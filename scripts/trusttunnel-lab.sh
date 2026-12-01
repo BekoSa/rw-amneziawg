@@ -33,7 +33,7 @@ case "$action" in
         docker build -f deploy/dev/Dockerfile.trusttunnel-client -t awg-tt-client:local .
         docker build -f apps/node-agent/Dockerfile --target trusttunnel-toolchain -t awg-tt-toolchain:local .
         docker build -f deploy/dev/Dockerfile.trusttunnel-server -t awg-tt-server:local .
-        docker build -f deploy/dev/Dockerfile.throne-client -t awg-throne-client:local .
+        docker build --build-arg "THRONE_VERSION=${THRONE_VERSION:-1.3.2}" -f deploy/dev/Dockerfile.throne-client -t awg-throne-client:local .
         ;;
     lint) lint ;;
     test|down)

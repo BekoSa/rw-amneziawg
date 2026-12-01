@@ -6,7 +6,7 @@ import json
 import yaml
 
 from awg_contracts.trusttunnel import TrustTunnelSubscriptionEntry
-from awg_capabilities import trusttunnel_supported, throne_trusttunnel_supported
+from awg_capabilities import trusttunnel_supported, native_trusttunnel_supported
 from . import StrictLoader, Unsupported, append_lines, Base64Renderer
 
 
@@ -22,7 +22,7 @@ def mihomo_proxy(entry: TrustTunnelSubscriptionEntry) -> dict:
 def enrich(stock: bytes, entries: list[TrustTunnelSubscriptionEntry], user_agent: str) -> bytes:
     if not entries or not trusttunnel_supported(user_agent):
         return stock
-    if throne_trusttunnel_supported(user_agent):
+    if native_trusttunnel_supported(user_agent):
         try:
             links = []
             for entry in entries:

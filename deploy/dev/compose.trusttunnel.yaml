@@ -15,6 +15,7 @@ services:
       PYTHONPATH: /workspace:/workspace/packages/contracts:/workspace/packages/awg-config:/workspace/apps/node-agent:/workspace/packages/subscription-renderers:/workspace/packages/capabilities
       TT_LAB: '1'
       THRONE_LAB: '1'
+      THRONE_VERSION: ${THRONE_VERSION:-1.3.2}
     networks:
       management: {ipv4_address: 10.241.12.3}
       client-control: {ipv4_address: 10.241.13.2}
@@ -64,7 +65,7 @@ services:
   tt-throne:
     <<: *hardened
     image: awg-throne-client:local
-    build: {context: ../.., dockerfile: deploy/dev/Dockerfile.throne-client}
+    build: {context: ../.., dockerfile: deploy/dev/Dockerfile.throne-client, args: {THRONE_VERSION: '${THRONE_VERSION:-1.3.2}'}}
     networks:
       underlay: {ipv4_address: 10.241.10.5}
       client-control: {ipv4_address: 10.241.13.5}

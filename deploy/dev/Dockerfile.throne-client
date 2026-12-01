@@ -1,5 +1,6 @@
 FROM awg-dev-tooling:local AS download
-RUN python -c 'import httpx,hashlib,zipfile,io; data=httpx.get("https://github.com/throneproj/Throne/releases/download/1.3.2/Throne-1.3.2-linux-amd64.zip",follow_redirects=True,timeout=180).raise_for_status().content; assert hashlib.sha256(data).hexdigest()=="e8af3be3e1bf54884539e4c631965af339acd703d8c69ea732575be9a71dd8a8"; zipfile.ZipFile(io.BytesIO(data)).extractall("/opt/throne")'
+ARG THRONE_VERSION=1.3.2
+RUN THRONE_VERSION="$THRONE_VERSION" python -c 'import httpx,hashlib,zipfile,io,os; version=os.environ["THRONE_VERSION"]; expected={"1.3.2":"e8af3be3e1bf54884539e4c631965af339acd703d8c69ea732575be9a71dd8a8","1.4.5":"7ef10c8f39c462d3372f2cffc264236ec455e55e9a4c83ec6e666bfbc068cb5f"}[version]; data=httpx.get(f"https://github.com/throneproj/Throne/releases/download/{version}/Throne-{version}-linux-amd64.zip",follow_redirects=True,timeout=180).raise_for_status().content; assert hashlib.sha256(data).hexdigest()==expected; zipfile.ZipFile(io.BytesIO(data)).extractall("/opt/throne")'
 FROM awg-dev-tooling:local
 # GUI automation and the bundled core run inside this image; no host X socket/TUN.
 RUN apt-get update && apt-get install -y --no-install-recommends xvfb xdotool xclip libgl1 libegl1 libopengl0 libxkbcommon0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xinerama0 libxcb-xkb1 libxkbcommon-x11-0 libfontconfig1 libdbus-1-3 libnss3 && rm -rf /var/lib/apt/lists/*

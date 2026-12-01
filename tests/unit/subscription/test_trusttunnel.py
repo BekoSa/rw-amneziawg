@@ -292,3 +292,34 @@ async def test_tt_has_independent_timeout_and_keeps_awg():
                            headers={'user-agent': 'Throne/1.3.2'},
                            enrichment_timeout=.01, trusttunnel_timeout=.5)
     assert b'wg://' in result.content and NATIVE.encode() in result.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('encoded', [False, True])
+async def test_trusttunnel_one_subscription_has_native_tt_and_awg31(encoded):
+    from awg_config import random_parameters
+    stock = b'vless://stock\n'
+    def upstream(req):
+        if '/trusttunnel/' in req.url.path:
+            assert req.url.params['native_format'] == 'deeplink'
+            return controller(req)
+        data = material()
+        data['peers'][0]['protocol'].update(version='3.1', parameters=random_parameters('3.1'))
+        return httpx.Response(200, json=data)
+    result = await request(lambda req: httpx.Response(200, content=base64.b64encode(stock) if encoded else stock),
+                           upstream, headers={'user-agent': 'TrustTunnelOne/0.1.0'})
+    plain = base64.b64decode(result.content) if encoded else result.content
+    assert plain.startswith(stock) and result.headers['cache-control'] == 'private, no-store'
+    line = next(line for line in plain.splitlines() if line.startswith(b'amneziawg://'))
+    payload = line.split(b'://', 1)[1].split(b'#', 1)[0]
+    conf = base64.urlsafe_b64decode(payload + b'=' * (-len(payload) % 4))
+    assert b'[Interface]' in conf and b'HeaderProtectionKey = ' in conf and b'[Peer]' in conf
+    assert NATIVE.encode() in plain
+
+
+@pytest.mark.asyncio
+async def test_trusttunnel_one_stock_denial_prevents_lookup():
+    result = await request(lambda req: httpx.Response(200, content=b'vless://blocked\n',
+        headers={'x-hwid-limit':'1'}), lambda req: pytest.fail('must not fetch credentials'),
+        headers={'user-agent':'TrustTunnelOne/0.1.0'})
+    assert result.content == b'vless://blocked\n'

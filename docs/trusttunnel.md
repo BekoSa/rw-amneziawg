@@ -116,7 +116,9 @@ download metadata; отображение дополнительных кноп�
 Mihomo TT output допускается для подтверждённого core>=1.19.32. Unknown embedded
 core и неподдерживаемые клиенты сохраняют stock/AWG поведение. Throne >=1.3.0
 получает native `tt://` в URI/Base64 подписке; импорт и TCP/UDP соединение проверены
-официальным Throne 1.3.2 в изолированном Docker lab. Для INCY поддержка TrustTunnel
+официальным Throne 1.3.2 в прежнем изолированном Docker lab; CI проверяет 1.3.2 и 1.4.5.
+TrustTunnel One получает тот же native deeplink в [версионированном контракте](trusttunnel-one.md).
+Для INCY поддержка TrustTunnel
 не заявлена. Отзыв/expiry/выход из squad и отдельная rotation
 TT credentials должны удалять доступ и завершать старые sessions.
 

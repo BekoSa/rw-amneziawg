@@ -39,6 +39,8 @@ FAMILIES = {
     'mihomo': ClientCapability('mihomo', 'mihomo', AWG31, 'MetaCubeX/mihomo v1.19.31 adapter/outbound/wireguard.go'),
     'throne': ClientCapability('throne', 'throne', AWG31, 'throneproj/Throne 1.3.1 src/configs/outbounds/wireguard.cpp'),
     # INCY documents AWG 2 fields only (Jc..I5); AWG 3.1 support is not confirmed.
+    # Explicit versioned subscription contract for the developing TrustTunnel One client.
+    'trusttunnel-one': ClientCapability('trusttunnel-one', 'incy', AWG31, 'TrustTunnel One subscription contract v1; client implementation pending'),
     'incy': ClientCapability('incy', 'incy', AWG2, 'incy.gitbook.io subscription-format'),
     # AmneziaVPN >= 5.0.1.5 imports AWG 3.1 (awgProtocolKeys in 5.0.3.0); used for subscription-page keys.
     'amneziavpn': ClientCapability('amneziavpn', 'amneziavpn', AWG31, 'amnezia-client 5.0.3.0 importController.cpp'),
@@ -74,6 +76,8 @@ def mihomo_core_supports(core: tuple[int, int, int] | None, protocol: ProtocolSp
 
 def identify(user_agent: str) -> ClientCapability:
     agent = user_agent.strip()
+    if trusttunnel_one_supported(agent):
+        return FAMILIES['trusttunnel-one']
     for family, pattern in _PREFIXED:
         if pattern.match(agent):
             return FAMILIES[family]
@@ -92,6 +96,15 @@ def throne_trusttunnel_supported(user_agent: str) -> bool:
     return match is not None and tuple(int(part) for part in match.groups()) >= (1, 3, 0)
 
 
+def trusttunnel_one_supported(user_agent: str) -> bool:
+    """An explicit versioned UA selects the planned native URI subscription contract."""
+    return re.fullmatch(r'TrustTunnelOne/v?\d+\.\d+\.\d+(?:\s+.*)?', user_agent.strip(), re.IGNORECASE) is not None
+
+
+def native_trusttunnel_supported(user_agent: str) -> bool:
+    return throne_trusttunnel_supported(user_agent) or trusttunnel_one_supported(user_agent)
+
+
 def trusttunnel_supported(user_agent: str) -> bool:
     """TT requires a known core; app and generic protocol names are insufficient.
 
@@ -102,4 +115,4 @@ def trusttunnel_supported(user_agent: str) -> bool:
     verified = re.fullmatch(r'(?:clash\.meta|mihomo)/v?\d+\.\d+\.\d+(?:\s+.*)?',
                             user_agent.strip(), re.IGNORECASE)
     return (verified is not None and core is not None and core >= (1, 19, 32)
-            or throne_trusttunnel_supported(user_agent))
+            or native_trusttunnel_supported(user_agent))

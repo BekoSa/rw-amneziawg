@@ -69,6 +69,7 @@ services:
       # Reachable only from the reverse proxy / stock subscription page on the panel network.
       AWG_GATEWAY_TRUST_FORWARDED: '1'
       AWG_GATEWAY_SUBPAGE_PASSTHROUGH: ${AWG_GATEWAY_SUBPAGE_PASSTHROUGH:-0}
+      AWG_GATEWAY_TRUSTTUNNEL_TIMEOUT: ${AWG_GATEWAY_TRUSTTUNNEL_TIMEOUT:-15}
     networks:
       awg:
       remnawave: {aliases: [awg-gateway]}

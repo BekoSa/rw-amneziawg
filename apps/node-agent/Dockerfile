@@ -21,6 +21,11 @@ RUN set -eu; \
     curl --fail --location --retry 3 "https://github.com/go-acme/lego/releases/download/v5.5.2/lego_v5.5.2_linux_${TARGETARCH}.tar.gz?download=1" -o lego.tar.gz; \
     echo "$lego_sha  lego.tar.gz" | sha256sum -c -; tar -xzf lego.tar.gz -C /out lego; \
     chmod 755 /out/trusttunnel_endpoint /out/lego
+# Upstream v1 reference exporter, for clients that cannot decode v2 (Throne 1.3.x).
+# It only serializes the current endpoint's TOML; the runtime remains v1.3.1.
+RUN curl --fail --location --retry 3 https://raw.githubusercontent.com/TrustTunnel/TrustTunnel/fab5b8353a19332f935fa30869307d37d4a898d1/scripts/config_to_deeplink.py -o /out/trusttunnel-deeplink-v1.py \
+    && echo '290dbc67314b3d49cff6d3bf3af4ddaafe1cbfe730ca33874aa8fffeca9d4667  /out/trusttunnel-deeplink-v1.py' | sha256sum -c - \
+    && chmod 644 /out/trusttunnel-deeplink-v1.py
 # Compile on bookworm so the binary uses the same libc/OpenSSL ABI as the Agent.
 RUN curl --fail --location --retry 3 https://www.haproxy.org/download/3.2/src/haproxy-3.2.5.tar.gz -o haproxy.tar.gz \
     && echo '77316a3e1b6c39245bc11ef58f4d6dadd063c014c1baec8f0d81798c519e072b  haproxy.tar.gz' | sha256sum -c - \

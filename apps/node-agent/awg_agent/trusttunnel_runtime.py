@@ -270,19 +270,33 @@ class TrustTunnelRuntime:
                 raise ValueError('unsupported native export')
             try:
                 with self.native_hosts() as hosts:
+                    # Endpoint >=1.3 emits v2 links. Export its current TOML and use
+                    # the pinned official v1 serializer for existing client compatibility.
                     result = subprocess.run(['trusttunnel_endpoint', str(self.config['vpn']), str(hosts),
                         '-c', peer.username, '-a', f'{desired.profile.endpoint.host}:{desired.profile.endpoint.port}',
-                        '--format', format, '--name', desired.profile.name], check=True,
+                        '--format', 'toml', '--name', desired.profile.name], check=True,
                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
-                if not result.stdout or len(result.stdout) > 1048576:
-                    raise RuntimeError('invalid export')
-                content = result.stdout.decode().strip()
-                if format == 'deeplink':
-                    links = [line for line in content.splitlines() if line.startswith('tt://?')]
+                    if not result.stdout or len(result.stdout) > 1048576:
+                        raise RuntimeError('invalid export')
+                    content = result.stdout.decode().strip()
+                    if format == 'toml':
+                        return content
+                    config = tomllib.loads(content)
+                    # Never silently discard a new authentication/security setting.
+                    if (config.get('skip_verification') is not False or
+                            config.get('client_random_auth_key') or config.get('subscription_url') or
+                            config.get('tls_profile', 'chrome') != 'chrome'):
+                        raise RuntimeError('configuration requires a newer deeplink format')
+                    path = hosts.parent / 'client-export.toml'
+                    atomic_write(path, result.stdout)
+                    result = subprocess.run(['python', '/usr/local/bin/trusttunnel-deeplink-v1.py', str(path)],
+                        check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+                    if not result.stdout or len(result.stdout) > 1048576:
+                        raise RuntimeError('invalid export')
+                    links = [line for line in result.stdout.decode().strip().splitlines() if line.startswith('tt://?')]
                     if len(links) != 1 or any(char.isspace() for char in links[0]):
                         raise RuntimeError('invalid native deeplink')
                     return links[0]
-                return content
             except Exception:
                 raise RuntimeError('TrustTunnel native export failed') from None
 

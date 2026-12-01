@@ -42,6 +42,7 @@ class GatewaySettings:
     max_material_bytes: int = 1024 * 1024
     stock_timeout: float = 15.0
     enrichment_timeout: float = 2.0
+    trusttunnel_timeout: float = 15.0
     material_max_age: float = 30.0
     # Production: the Gateway is reachable only from a TLS reverse proxy or the stock subscription page,
     # so their X-Forwarded-* headers are authoritative. Never enable on a directly exposed Gateway.
@@ -58,6 +59,8 @@ class GatewaySettings:
             raise ValueError('subscription_prefix must start and end with /')
         if min(self.max_enrichment_bytes, self.max_material_bytes, self.stock_timeout, self.enrichment_timeout, self.material_max_age) <= 0:
             raise ValueError('limits must be positive')
+        if not 0 < self.trusttunnel_timeout <= 60:
+            raise ValueError('TrustTunnel timeout must be in (0, 60] seconds')
 
     @classmethod
     def from_env(cls):
@@ -70,6 +73,7 @@ class GatewaySettings:
                    controller_url=os.environ.get('AWG_GATEWAY_CONTROLLER_URL', 'http://controller:8080'),
                    controller_token=token,
                    metrics_token=os.environ.get('AWG_GATEWAY_METRICS_TOKEN', ''),
+                   trusttunnel_timeout=float(os.environ.get('AWG_GATEWAY_TRUSTTUNNEL_TIMEOUT', '15')),
                    subscription_prefix=os.environ.get('AWG_GATEWAY_SUBSCRIPTION_PREFIX', '/api/sub/'),
                    trust_forwarded=os.environ.get('AWG_GATEWAY_TRUST_FORWARDED') == '1',
                    subpage_passthrough=os.environ.get('AWG_GATEWAY_SUBPAGE_PASSTHROUGH') == '1')
@@ -218,7 +222,9 @@ def create_app(settings: GatewaySettings | None = None, stock_client: httpx.Asyn
             url += '?native_format=' + native_format
         result = await app.state.controller.send(httpx.Request('POST', url,
             headers={'authorization': 'Bearer ' + config.controller_token, 'accept': 'application/json'},
-            json={'subscription_token': token}), stream=True, follow_redirects=False)
+            json={'subscription_token': token},
+            extensions={'timeout': httpx.Timeout(config.trusttunnel_timeout).as_dict()}),
+            stream=True, follow_redirects=False)
         try:
             result.raise_for_status()
             if result.headers.get('content-encoding', 'identity') != 'identity':
@@ -313,7 +319,7 @@ def create_app(settings: GatewaySettings | None = None, stock_client: httpx.Asyn
                 and upstream.headers.get('content-encoding', 'identity').lower() == 'identity'
                 and 'no-transform' not in upstream.headers.get('cache-control', '').lower()):
             try:
-                async with asyncio.timeout(config.enrichment_timeout):
+                async with asyncio.timeout(config.trusttunnel_timeout):
                     entries = (await tt_material(token)).entries
                 # Keep AWG provider output byte-for-byte when TT has nothing publishable.
                 body = tt_renderer.enrich(body, entries, request.headers.get('user-agent', ''))
@@ -361,7 +367,7 @@ def create_app(settings: GatewaySettings | None = None, stock_client: httpx.Asyn
         headers = sanitize_headers(upstream.headers.raw)
         await upstream.aclose()
         try:
-            async with asyncio.timeout(config.enrichment_timeout):
+            async with asyncio.timeout(config.trusttunnel_timeout):
                 entry = (await tt_material(token, format)).entries[int(index)]
                 body = tt_renderer.native(entry, format)
             headers = [(name, value) for name, value in headers
@@ -475,7 +481,7 @@ def create_app(settings: GatewaySettings | None = None, stock_client: httpx.Asyn
                         f' controller_status={status}' if status else '')
         if info or trusttunnel_supported(request.headers.get('user-agent', '')):
             try:
-                async with asyncio.timeout(config.enrichment_timeout):
+                async with asyncio.timeout(config.trusttunnel_timeout):
                     native_format = 'all' if info else 'deeplink' if throne_trusttunnel_supported(request.headers.get('user-agent', '')) else None
                     entries = (await tt_material(matched['token'], native_format)).entries
                     if info:
@@ -484,6 +490,9 @@ def create_app(settings: GatewaySettings | None = None, stock_client: httpx.Asyn
                         result = tt_renderer.enrich_info(result, entries, download)
                     else:
                         result = tt_renderer.enrich(result, entries, request.headers.get('user-agent', ''))
+                log.info('subscription client=%s trusttunnel ready_entries=%d deeplinks=%d toml=%d', client,
+                         len(entries), sum(e.native_deeplink is not None for e in entries),
+                         sum(e.native_toml is not None for e in entries))
             except Exception as error:
                 app.state.render_errors += 1
                 log.warning('subscription client=%s trusttunnel=failed error=%s', client, type(error).__name__)

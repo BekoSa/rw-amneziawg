@@ -6,7 +6,7 @@ import json
 import yaml
 
 from awg_contracts.trusttunnel import TrustTunnelSubscriptionEntry
-from awg_capabilities import trusttunnel_supported, throne_trusttunnel_supported
+from awg_capabilities import trusttunnel_supported, native_trusttunnel_supported
 from . import StrictLoader, Unsupported, append_lines, Base64Renderer
 
 
@@ -22,9 +22,18 @@ def mihomo_proxy(entry: TrustTunnelSubscriptionEntry) -> dict:
 def enrich(stock: bytes, entries: list[TrustTunnelSubscriptionEntry], user_agent: str) -> bytes:
     if not entries or not trusttunnel_supported(user_agent):
         return stock
-    if throne_trusttunnel_supported(user_agent):
+    if native_trusttunnel_supported(user_agent):
         try:
-            links = list(dict.fromkeys(native(entry, 'deeplink').decode('utf-8') for entry in entries))
+            links = []
+            for entry in entries:
+                try:
+                    link = native(entry, 'deeplink').decode('utf-8')
+                except (ValueError, UnicodeError):
+                    continue
+                if link not in links:
+                    links.append(link)
+            if not links:
+                return stock
             try:
                 return append_lines(stock, links)
             except (ValueError, UnicodeError):
@@ -79,7 +88,10 @@ def enrich_info(stock: bytes, entries: list[TrustTunnelSubscriptionEntry], downl
         links, downloads = [], []
         for index, entry in enumerate(entries):
             if entry.native_deeplink is not None:
-                links.append(native(entry, 'deeplink').decode('utf-8'))
+                try:
+                    links.append(native(entry, 'deeplink').decode('utf-8'))
+                except (ValueError, UnicodeError):
+                    pass
             if entry.native_toml is not None:
                 downloads.append({'name': entry.name, 'format': 'toml',
                                   'url': f'{download_url}?format=toml&i={index}'})

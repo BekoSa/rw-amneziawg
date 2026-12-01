@@ -396,3 +396,49 @@ async def test_tt_stale_cached_snapshot_cannot_resurrect_authoritative_revoke(se
     await c.trusttunnel.reconcile({stale_active.user_uuid:stale_active})
     desired = next(iter(agent.desired.values()))
     assert not desired.clients, 'cache revoke must dominate an earlier ACTIVE snapshot'
+
+
+@pytest.mark.asyncio
+async def test_tt_native_partial_failure_keeps_successful_format(setup_tt):
+    c, upstream, agent, p = setup_tt
+    await activate(c, p)
+    original = agent.trusttunnel_export
+
+    async def export(registration, deployment_id, peer_id, format):
+        if format == 'deeplink':
+            raise AgentError('temporary export failure')
+        return await original(registration, deployment_id, peer_id, format)
+
+    agent.trusttunnel_export = export
+    result = await c.trusttunnel.material('stock-token', native_format='all')
+    assert len(result.entries) == 1
+    assert result.entries[0].native_deeplink is None
+    assert result.entries[0].native_toml.get_secret_value() == 'native-toml-fixture'
+
+
+@pytest.mark.asyncio
+async def test_tt_native_export_rechecks_rotation_after_network_io(setup_tt):
+    import asyncio
+    c, upstream, agent, p = setup_tt
+    await activate(c, p)
+    started, release = asyncio.Event(), asyncio.Event()
+    original = agent.trusttunnel_export
+
+    async def export(*args):
+        started.set()
+        await release.wait()
+        return await original(*args)
+
+    agent.trusttunnel_export = export
+    task = asyncio.create_task(c.trusttunnel.material('stock-token', native_format='deeplink'))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        # Rotation must not wait for the slow export or publish the old generation.
+        await asyncio.wait_for(c.trusttunnel.rotate_credentials(upstream.current.user_uuid), 3)
+        release.set()
+        assert not (await asyncio.wait_for(task, 3)).entries
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

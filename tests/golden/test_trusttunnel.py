@@ -92,3 +92,12 @@ def test_throne_existing_tt_scheme_does_not_block_other_native_entries(tt_entry)
     from subscription_renderers.trusttunnel import enrich
     stock = b'vless://stock\ntt://existing:secret@other.example:443\n'
     assert enrich(stock, [tt_entry], 'Throne/1.3.0') == stock + tt_entry.native_deeplink.get_secret_value().encode() + b'\n'
+
+
+def test_throne_partial_native_failure_keeps_other_links(tt_entry):
+    from subscription_renderers.trusttunnel import enrich, enrich_info
+    broken = tt_entry.model_copy(update={'native_deeplink': None})
+    stock = b'vless://stock\n'
+    assert enrich(stock, [broken, tt_entry], 'Throne/1.3.2') == stock + tt_entry.native_deeplink.get_secret_value().encode() + b'\n'
+    info = enrich_info(b'{"response":{"links":[]}}', [broken, tt_entry], '/api/sub/token/trusttunnel')
+    assert json.loads(info)['response']['links'] == [tt_entry.native_deeplink.get_secret_value()]

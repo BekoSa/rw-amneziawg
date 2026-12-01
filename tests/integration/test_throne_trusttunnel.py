@@ -1,4 +1,4 @@
-"""Official Throne 1.3.2 imports enriched subscriptions and carries real payload."""
+"""Pinned official Throne releases import enriched subscriptions and carry real payload."""
 import base64
 import os
 
@@ -34,7 +34,7 @@ def test_official_throne_imports_native_tt_in_subscription_and_proxies_tcp_udp(e
     stock = b'vless://00000000-0000-4000-8000-000000000002@192.0.2.1:443?security=tls#stock\n'
     if encoding == 'base64':
         stock = base64.b64encode(stock)
-    subscription = enrich(stock, [entry], 'Throne/1.3.2')
+    subscription = enrich(stock, [entry], 'Throne/' + os.environ.get('THRONE_VERSION', '1.3.2'))
     assert subscription != stock
     imported = call(THRONE, '/configure', {'subscription': subscription.decode()}, timeout=120)
     assert imported['imported'] and imported['started'] and imported['tls_verified'], imported

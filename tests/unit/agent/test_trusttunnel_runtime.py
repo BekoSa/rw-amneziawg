@@ -44,7 +44,9 @@ def test_runtime_refuses_host_and_conflicting_transport(monkeypatch, tmp_path):
         with pytest.raises(ValueError): validate_ports(port, 80, 443)
 
 
-def test_native_deeplink_export_strips_upstream_qr_footer(monkeypatch, tmp_path):
+@pytest.mark.parametrize('auth_key', ['', 'requires-v2'])
+def test_native_deeplink_uses_official_v1_serializer(monkeypatch, tmp_path, auth_key):
+    from pathlib import Path
     from awg_agent.trusttunnel_runtime import TrustTunnelRuntime
     runtime = object.__new__(TrustTunnelRuntime)
     runtime.lock = threading.RLock()
@@ -53,10 +55,26 @@ def test_native_deeplink_export_strips_upstream_qr_footer(monkeypatch, tmp_path)
     def native_hosts():
         yield runtime.config['hosts']
     runtime.native_hosts = native_hosts
-    monkeypatch.setattr('awg_agent.trusttunnel_runtime.subprocess.run', lambda *a, **kw:
-        SimpleNamespace(stdout=b'tt://?AAEBAQ\n\nTo connect on mobile, scan QR: https://trusttunnel.org/qr.html#tt=AAEBAQ\n'))
-    config = desired()
-    assert runtime.export(config, config.clients[0], 'deeplink') == 'tt://?AAEBAQ'
+    calls = []
+    config = ('skip_verification = false\nclient_random_auth_key = "' + auth_key + '"\n').encode()
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if argv[0] == 'trusttunnel_endpoint':
+            assert argv[argv.index('--format')+1] == 'toml'
+            return SimpleNamespace(stdout=config)
+        assert argv[:2] == ['python', '/usr/local/bin/trusttunnel-deeplink-v1.py']
+        path = Path(argv[2])
+        assert path.read_bytes() == config and path.stat().st_mode & 0o777 == 0o600
+        return SimpleNamespace(stdout=b'tt://?AAEBAQ\n')
+    monkeypatch.setattr('awg_agent.trusttunnel_runtime.subprocess.run', run)
+    profile = desired()
+    if auth_key:
+        with pytest.raises(RuntimeError, match='native export failed'):
+            runtime.export(profile, profile.clients[0], 'deeplink')
+        assert len(calls) == 1
+    else:
+        assert runtime.export(profile, profile.clients[0], 'deeplink') == 'tt://?AAEBAQ'
+        assert len(calls) == 2
 
 
 def certificate_chain(include_key=False):

@@ -5,6 +5,7 @@ never fetches a second users snapshot or connects to a stock database.
 """
 import asyncio
 import json
+import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
@@ -20,6 +21,7 @@ from .db import LOCK_ID
 from .managed_node import NODE_LOCK_ID
 
 TT_LOCK_ID = 472319814
+log = logging.getLogger(__name__)
 
 
 async def one(conn, query, params=()):
@@ -352,70 +354,109 @@ class TrustTunnelController:
             raise AgentError('Export unavailable')
         return TrustTunnelExportResponse(peer_id=peer_id, format=format, content=content)
 
+    async def _material_candidates(self, conn, user, peer_id):
+        """Caller holds TT_LOCK_ID; no network I/O in this read phase."""
+        candidates = []
+        stored = await one(conn, 'SELECT * FROM awg_users WHERE id=%s AND NOT deleted', (user.user_uuid,))
+        credential = await one(conn, 'SELECT * FROM tt_credentials WHERE user_id=%s', (user.user_uuid,))
+        if not stored or not credential:
+            return []
+        cached_user = User.model_validate(stored['upstream'])
+        for row in await rows(conn, '''SELECT d.*,p.id AS peer_id,p.credential_generation AS peer_generation,
+            n.registration,f.active FROM tt_peers p JOIN tt_deployments d ON d.id=p.deployment_id
+            JOIN awg_nodes n ON n.id=d.node_id JOIN tt_profiles f ON f.id=d.profile_id
+            WHERE p.user_id=%s AND p.present ORDER BY p.id''', (user.user_uuid,)):
+            if peer_id is not None and row['peer_id'] != peer_id:
+                continue
+            if not row['encrypted_desired'] or not row['actual'] or not row['active']:
+                continue
+            desired = self._decrypt_desired(row)
+            actual = TrustTunnelActual.model_validate(row['actual'])
+            active = TrustTunnelProfile.model_validate(row['active'])
+            registration = NodeRegistration.model_validate(row['registration'])
+            if self.resources is not None and not await self.resources.publishable(conn, desired.node_id,
+                    desired.deployment_id, active.endpoint.port, 'trusttunnel'):
+                continue
+            if (not self._publishable(row, desired, actual, active, registration, datetime.now(timezone.utc)) or
+                    not eligible(user, active.access.squad_ids, active.access.user_ids,
+                                 int(stored['usage']), self.settings.quota_policy) or
+                    not eligible(cached_user, active.access.squad_ids, active.access.user_ids,
+                                 int(stored['usage']), self.settings.quota_policy)):
+                continue
+            peer = next((client for client in desired.clients if client.peer_id == row['peer_id'] and
+                         client.user_uuid == user.user_uuid and
+                         client.credential_generation == credential['credential_generation'] and
+                         client.username == credential['username']), None)
+            if peer is None or row['peer_generation'] != credential['credential_generation']:
+                continue
+            password = self.vault.decrypt(self._credential_context(user.user_uuid, credential['credential_generation']),
+                                          credential['encrypted_password'])
+            if not secrets.compare_digest(peer.password.get_secret_value(), password):
+                continue
+            entry = TrustTunnelSubscriptionEntry(profile_id=active.profile_id,
+                node_id=desired.node_id, peer_id=peer.peer_id, name=active.name, endpoint=active.endpoint,
+                tls_server_name=active.tls.domain, username=credential['username'], password=password,
+                credential_generation=credential['credential_generation'])
+            # Identity, generation, desired digest and served certificate must still
+            # match when the remote export finishes.
+            candidates.append((entry, registration, desired.deployment_id, row['desired_digest'],
+                               actual.certificate_generation, actual.fingerprint))
+        return candidates
+
     async def _material_for_user(self, user, *, native_format=None, peer_id=None):
+        async with self.db.connect() as conn:
+            await conn.execute('SELECT pg_advisory_xact_lock(%s)', (TT_LOCK_ID,))
+            candidates = await self._material_candidates(conn, user, peer_id)
+        if not native_format or not candidates:
+            return TrustTunnelMaterial(user_uuid=user.user_uuid, entries=[c[0] for c in candidates])
+
+        # Network calls must not hold TT_LOCK_ID: otherwise a slow node/renewal
+        # can block every subscription and lifecycle update. Bound the total
+        # export time, not ten seconds per profile, and keep successful formats.
+        formats = ('deeplink', 'toml') if native_format == 'all' else (native_format,)
+        limit = asyncio.Semaphore(8)
+
+        async def export(candidate, format):
+            entry, registration, deployment_id, *_ = candidate
+            async with limit:
+                exported = await self.agents.trusttunnel_export(registration, deployment_id, entry.peer_id, format)
+            if exported.peer_id != entry.peer_id or exported.format != format:
+                raise AgentError('Export identity mismatch')
+            return exported.content
+
+        tasks = {asyncio.create_task(export(candidate, format)): (candidate[0].peer_id, format)
+                 for candidate in candidates for format in formats}
+        native = {}
+        try:
+            done, pending = await asyncio.wait(tasks, timeout=10)
+            for task in done:
+                identifier, format = tasks[task]
+                try:
+                    content = task.result()
+                except Exception as failure:
+                    log.warning('trusttunnel export format=%s failed error=%s', format, type(failure).__name__)
+                    continue
+                native.setdefault(identifier, {})['native_'+format] = content
+            if pending:
+                log.warning('trusttunnel export timed_out=%d', len(pending))
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        # Re-read all publication gates under the same lifecycle lock. Never
+        # publish an export from a revoked user, rotated credential, changed
+        # revision, expired/changed certificate or no-longer-ready ingress.
+        previous = {candidate[0].peer_id: candidate for candidate in candidates}
         output = []
         async with self.db.connect() as conn:
-            # Serialize with rotation/Apply so stale secrets cannot be published
-            # from a concurrently edited generation or pending revoke snapshot.
             await conn.execute('SELECT pg_advisory_xact_lock(%s)', (TT_LOCK_ID,))
-            stored = await one(conn, 'SELECT * FROM awg_users WHERE id=%s AND NOT deleted', (user.user_uuid,))
-            credential = await one(conn, 'SELECT * FROM tt_credentials WHERE user_id=%s', (user.user_uuid,))
-            if not stored or not credential:
-                return TrustTunnelMaterial(user_uuid=user.user_uuid)
-            cached_user = User.model_validate(stored['upstream'])
-            for row in await rows(conn, '''SELECT d.*,p.id AS peer_id,p.credential_generation AS peer_generation,
-                n.registration,f.active FROM tt_peers p JOIN tt_deployments d ON d.id=p.deployment_id
-                JOIN awg_nodes n ON n.id=d.node_id JOIN tt_profiles f ON f.id=d.profile_id
-                WHERE p.user_id=%s AND p.present''', (user.user_uuid,)):
-                if peer_id is not None and row['peer_id'] != peer_id:
-                    continue
-                if not row['encrypted_desired'] or not row['actual'] or not row['active']:
-                    continue
-                desired = self._decrypt_desired(row)
-                actual = TrustTunnelActual.model_validate(row['actual'])
-                active = TrustTunnelProfile.model_validate(row['active'])
-                registration = NodeRegistration.model_validate(row['registration'])
-                if self.resources is not None and not await self.resources.publishable(conn, desired.node_id,
-                        desired.deployment_id, active.endpoint.port, 'trusttunnel'):
-                    continue
-                if (not self._publishable(row, desired, actual, active, registration, datetime.now(timezone.utc)) or
-                        not eligible(user, active.access.squad_ids, active.access.user_ids,
-                                     int(stored['usage']), self.settings.quota_policy) or
-                        not eligible(cached_user, active.access.squad_ids, active.access.user_ids,
-                                     int(stored['usage']), self.settings.quota_policy)):
-                    continue
-                peer = next((client for client in desired.clients if client.peer_id == row['peer_id'] and
-                             client.user_uuid == user.user_uuid and
-                             client.credential_generation == credential['credential_generation'] and
-                             client.username == credential['username']), None)
-                if peer is None or row['peer_generation'] != credential['credential_generation']:
-                    continue
-                password = self.vault.decrypt(self._credential_context(user.user_uuid, credential['credential_generation']),
-                                              credential['encrypted_password'])
-                if not secrets.compare_digest(peer.password.get_secret_value(), password):
-                    continue
-                native = {}
-                formats = ['deeplink','toml'] if native_format == 'all' else [native_format] if native_format else []
-                try:
-                    exports = await asyncio.wait_for(asyncio.gather(*(self.agents.trusttunnel_export(
-                        registration, desired.deployment_id, peer.peer_id, format) for format in formats)), timeout=10)
-                except TimeoutError:
-                    raise AgentError('Export timed out', 'AGENT_TIMEOUT') from None
-                for format, exported in zip(formats, exports):
-                    if exported.peer_id != peer.peer_id or exported.format != format:
-                        raise AgentError('Export identity mismatch')
-                    native['native_'+format] = exported.content
-                # Bounded exports can cross certificate expiry; repeat freshness.
-                if (not self._publishable(row, desired, actual, active, registration, datetime.now(timezone.utc)) or
-                        not eligible(user, active.access.squad_ids, active.access.user_ids,
-                                     int(stored['usage']), self.settings.quota_policy) or
-                        not eligible(cached_user, active.access.squad_ids, active.access.user_ids,
-                                     int(stored['usage']), self.settings.quota_policy)):
-                    continue
-                output.append(TrustTunnelSubscriptionEntry(profile_id=active.profile_id,
-                    node_id=desired.node_id, peer_id=peer.peer_id, name=active.name, endpoint=active.endpoint,
-                    tls_server_name=active.tls.domain, username=credential['username'], password=password,
-                    credential_generation=credential['credential_generation'], **native))
+            for candidate in await self._material_candidates(conn, user, peer_id):
+                entry = candidate[0]
+                if previous.get(entry.peer_id) == candidate:
+                    entry = entry.model_copy(update=native.get(entry.peer_id, {}))
+                output.append(entry)
         return TrustTunnelMaterial(user_uuid=user.user_uuid, entries=output)
 
     async def profiles(self):

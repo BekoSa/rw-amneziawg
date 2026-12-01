@@ -87,6 +87,18 @@ served fingerprint. Отдельный durable last-served pointer позвол�
 Для официального клиента нода дополняет экспортную цепочку проверенным root из
 доверенного CA store: custom certificate клиента использует отдельный trust store.
 Формат создаёт upstream exporter; сертификат, обслуживаемый endpoint, не меняется.
+Endpoint 1.3.1 экспортирует TOML; для совместимости с Throne 1.3.x deeplink v1
+создаёт официальный reference exporter из TrustTunnel v1.1.0, закреплённый
+по commit и SHA256. Новый runtime не откатывается. Настройки, требующие v2,
+не понижаются молча до v1.
+
+Gateway использует отдельный бюджет TrustTunnel (15 секунд по умолчанию,
+`AWG_GATEWAY_TRUSTTUNNEL_TIMEOUT`, максимум 60), не меняя таймаут AWG.
+Controller ограничивает суммарное время native export десятью секундами,
+не держит lifecycle lock при сетевых вызовах и повторно проверяет READY,
+ревизию, сертификат и credentials перед выдачей. Ошибка одного native export
+не удаляет другие успешные ссылки; отозванные или неготовые профили
+по-прежнему исключаются. Логи содержат только типы ошибок и счётчики.
 Gateway предоставляет отдельную ссылку скачивания:
 
 ```text
@@ -104,7 +116,9 @@ download metadata; отображение дополнительных кноп�
 Mihomo TT output допускается для подтверждённого core>=1.19.32. Unknown embedded
 core и неподдерживаемые клиенты сохраняют stock/AWG поведение. Throne >=1.3.0
 получает native `tt://` в URI/Base64 подписке; импорт и TCP/UDP соединение проверены
-официальным Throne 1.3.2 в изолированном Docker lab. Для INCY поддержка TrustTunnel
+официальным Throne 1.3.2 в прежнем изолированном Docker lab; CI проверяет 1.3.2 и 1.4.5.
+TrustTunnel One получает тот же native deeplink в [версионированном контракте](trusttunnel-one.md).
+Для INCY поддержка TrustTunnel
 не заявлена. Отзыв/expiry/выход из squad и отдельная rotation
 TT credentials должны удалять доступ и завершать старые sessions.
 
@@ -145,11 +159,11 @@ domain, DNS, ingress и операторский smoke. Конкретные р�
 
 | Компонент | Версия | Где закреплён |
 |---|---|---|
-| TrustTunnel endpoint | 1.1.0 | Agent Dockerfile, SHA256 для amd64/arm64 |
+| TrustTunnel endpoint | 1.3.1 | Agent Dockerfile, SHA256 для amd64/arm64 |
 | lego | 5.5.2 | Agent Dockerfile, SHA256 для amd64/arm64 |
 | HAProxy | 3.2.5 | Agent Dockerfile, SHA256 исходников, сборка на bookworm |
 | Mihomo lab client | 1.19.32 | Dockerfile.trusttunnel-client, SHA256 |
-| TrustTunnel lab client | 1.1.5 | Dockerfile.trusttunnel-client, SHA256 |
+| TrustTunnel lab client | 1.3.0 | Dockerfile.trusttunnel-client, SHA256 |
 | Pebble | 2.8.0 | Dockerfile.pebble, image digest |
 
 Обновление версии требует проверки контракта, exporter fixtures и реального lab.

@@ -130,7 +130,7 @@ def action(path, body):
             process.terminate()
             process.wait(timeout=5)
         Path('/tmp/endpoint.toml').write_text(body['toml'])
-        subprocess.run(['setup_wizard', '--mode', 'non-interactive', '--endpoint_config',
+        subprocess.run(['trusttunnel_client', '--setup-wizard', '--mode', 'non-interactive', '--endpoint_config',
             '/tmp/endpoint.toml', '--settings', '/tmp/native.toml'], check=True,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
         config = Path('/tmp/native.toml').read_text()

@@ -145,11 +145,11 @@ domain, DNS, ingress и операторский smoke. Конкретные р�
 
 | Компонент | Версия | Где закреплён |
 |---|---|---|
-| TrustTunnel endpoint | 1.1.0 | Agent Dockerfile, SHA256 для amd64/arm64 |
+| TrustTunnel endpoint | 1.3.1 | Agent Dockerfile, SHA256 для amd64/arm64 |
 | lego | 5.5.2 | Agent Dockerfile, SHA256 для amd64/arm64 |
 | HAProxy | 3.2.5 | Agent Dockerfile, SHA256 исходников, сборка на bookworm |
 | Mihomo lab client | 1.19.32 | Dockerfile.trusttunnel-client, SHA256 |
-| TrustTunnel lab client | 1.1.5 | Dockerfile.trusttunnel-client, SHA256 |
+| TrustTunnel lab client | 1.3.0 | Dockerfile.trusttunnel-client, SHA256 |
 | Pebble | 2.8.0 | Dockerfile.pebble, image digest |
 
 Обновление версии требует проверки контракта, exporter fixtures и реального lab.

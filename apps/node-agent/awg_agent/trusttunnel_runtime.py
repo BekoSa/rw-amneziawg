@@ -141,7 +141,7 @@ class TrustTunnelRuntime:
         try:
             version = subprocess.run(['trusttunnel_endpoint', '--version'], check=True, capture_output=True, timeout=10).stdout.decode()
             lego = subprocess.run(['lego', '--version'], check=True, capture_output=True, timeout=10).stdout.decode()
-            if '1.1.0' not in version or '5.5.2' not in lego:
+            if '1.3.1' not in version or '5.5.2' not in lego:
                 raise RuntimeError('incompatible TrustTunnel toolchain')
         except Exception:
             raise RuntimeError('pinned TrustTunnel toolchain is unavailable') from None

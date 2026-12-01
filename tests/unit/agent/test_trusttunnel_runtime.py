@@ -56,7 +56,7 @@ def test_native_deeplink_uses_official_v1_serializer(monkeypatch, tmp_path, auth
         yield runtime.config['hosts']
     runtime.native_hosts = native_hosts
     calls = []
-    config = ('skip_verification = false\\nclient_random_auth_key = "' + auth_key + '"\\n').encode()
+    config = ('skip_verification = false\nclient_random_auth_key = "' + auth_key + '"\n').encode()
     def run(argv, **kwargs):
         calls.append(argv)
         if argv[0] == 'trusttunnel_endpoint':
@@ -65,7 +65,7 @@ def test_native_deeplink_uses_official_v1_serializer(monkeypatch, tmp_path, auth
         assert argv[:2] == ['python', '/usr/local/bin/trusttunnel-deeplink-v1.py']
         path = Path(argv[2])
         assert path.read_bytes() == config and path.stat().st_mode & 0o777 == 0o600
-        return SimpleNamespace(stdout=b'tt://?AAEBAQ\\n')
+        return SimpleNamespace(stdout=b'tt://?AAEBAQ\n')
     monkeypatch.setattr('awg_agent.trusttunnel_runtime.subprocess.run', run)
     profile = desired()
     if auth_key:

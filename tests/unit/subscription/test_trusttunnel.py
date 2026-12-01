@@ -288,7 +288,7 @@ async def test_tt_has_independent_timeout_and_keeps_awg():
             assert req.extensions['timeout']['read'] == .5
             return controller(req)
         return httpx.Response(200, json=material())
-    result = await request(lambda req: httpx.Response(200, content=b'vless://stock\\n'), slower,
+    result = await request(lambda req: httpx.Response(200, content=b'vless://stock\n'), slower,
                            headers={'user-agent': 'Throne/1.3.2'},
                            enrichment_timeout=.01, trusttunnel_timeout=.5)
     assert b'wg://' in result.content and NATIVE.encode() in result.content

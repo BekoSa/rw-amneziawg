@@ -132,6 +132,7 @@ async def test_tt_status_expiry_renewal_and_rotation_hide_credentials(app):
         'actual': {'state': 'DEGRADED', 'desired_revision': 3, 'applied_revision': 2,
             'healthy': False, 'certificate_state': 'ERROR', 'not_after': '2026-10-20T00:00:00Z',
             'next_attempt_at': '2026-10-10T00:00:00Z', 'certificate_error_code': 'ACME_RENEWAL_FAILED'}}]
+    app.fake.status.append({'profile_id': PROFILE, 'node_id': 'former-node', 'actual': {'state': 'READY'}})
     app.fake.peers = [{'id': 'peer', 'user_id': USER, 'profile_id': PROFILE, 'node_id': NODE,
         'credential_generation': 2, 'credential_username': 'opaque-username', 'present': True,
         'user_status': 'ACTIVE', 'password': SECRET, 'native_deeplink': 'tt://?' + SECRET}]
@@ -153,6 +154,9 @@ async def test_tt_status_expiry_renewal_and_rotation_hide_credentials(app):
         assert USER in text and '2' in text and 'активен' in text
         assert SECRET not in text and 'tt://' not in text
         await pilot.press('k')
+        await pilot.pause()
+        assert not any('rotate' in path for _, path, _ in app.fake.calls)
+        app.screen.query_one('#confirm').press()
         await pilot.pause()
         assert ('POST', f'trusttunnel/users/{USER}/credentials/rotate', None) in app.fake.calls
 
@@ -296,3 +300,78 @@ async def test_tt_export_errors_never_echo_controller_secret_body():
         assert app.screen.query_one('#export-content', TextArea).text == ''
         status = str(app.screen.query_one('#status', Static).render())
         assert '401' in status and SECRET not in status
+
+
+async def test_edit_tt_profile_with_removed_node_requires_fresh_selection(app):
+    app.fake.profiles = [{'id': PROFILE, 'draft': {'profile_id': PROFILE, 'name': 'TT',
+        'node_ids': ['removed'], 'endpoint': {'host': 'vpn.example.com', 'port': 8443}}}]
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        app.query_one('#tabs').active = 'trusttunnel'
+        await pilot.pause()
+        await pilot.press('e')
+        await pilot.pause()
+        assert app.screen.query_one('#node').value is Select.NULL
+        assert app.screen.query_one('#validate').disabled
+
+
+async def test_named_tt_users_filter_and_actions_keep_stable_ids(app):
+    app.fake.profiles = [{'id': PROFILE, 'draft': {'name': 'Berlin TT', 'node_ids': [NODE],
+                         'endpoint': {'host': 'vpn.example.com', 'port': 443}}}]
+    peer = dict(profile_id=PROFILE, node_id=NODE, credential_generation=2, present=True,
+                username='[blue]Alice', credential_username='opaque-login', password=SECRET)
+    app.fake.peers = [dict(peer, id='p1', user_id='first-user'), dict(peer, id='p2', user_id='second-user')]
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        app.query_one('#tabs').active = 'trusttunnel-peers'
+        await pilot.pause()
+        table = app.query_one('#trusttunnel-peers-table', DataTable)
+        row = table.get_row_at(0)
+        assert list(map(str, [row[0], row[7], row[8]])) == ['[blue]Alice', 'Berlin TT', 'de-1']
+        assert 'opaque-login' not in str(table.get_row_at(0))
+        assert '[blue]Alice · Berlin TT · de-1' in str(app.query_one('#tt-detail').render())
+        await pilot.press('slash')
+        search = app.query_one('#tt-filter', Input)
+        assert search.has_focus
+        for term, count in [('alice', 2), ('BERLIN', 2), ('de-1', 2), ('opaque-login', 0), ('second-user', 1)]:
+            search.value = term
+            await pilot.pause()
+            assert table.row_count == count
+        await pilot.press('enter', 'escape')
+        await pilot.pause()
+        assert table.row_count == 2 and table.cursor_row == 1
+        app.fake.peers.reverse()
+        await app.load_trusttunnel().wait()
+        assert table.cursor_row == 0
+        await pilot.press('x')
+        await pilot.pause()
+        assert app.screen.peer_id == 'p2'
+        label = str(app.screen.query_one('#export-identity').render())
+        assert 'second-user' in label and 'Alice' in label and 'Berlin TT' in label
+        await pilot.press('escape', 'k')
+        await pilot.pause()
+        assert 'second-user' in str(app.screen.query_one('#identity').render())
+        app.screen.query_one('#confirm').press()
+        await pilot.pause()
+        assert ('POST', 'trusttunnel/users/second-user/credentials/rotate', None) in app.fake.calls
+
+
+async def test_tt_session_activity_and_unknown_traffic(app):
+    from awg_tui.app import when
+
+    stamp = '2026-04-04T20:00:00Z'
+    peer = dict(profile_id=PROFILE, node_id=NODE, credential_generation=2, present=True, username='Alice')
+    app.fake.peers = [
+        dict(peer, id='p1', user_id='u1', online=True, last_activity_at=stamp, rx_total=0, tx_total='512'),
+        dict(peer, id='p2', user_id='u2', online=None, rx_total=None, tx_total=None),
+    ]
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        app.query_one('#tabs').active = 'trusttunnel-peers'
+        await pilot.pause()
+        table = app.query_one('#trusttunnel-peers-table', DataTable)
+        assert table.get_row_at(0)[1:6] == ['онлайн', when(stamp), '512 B', '0 B', '512 B']
+        assert table.get_row_at(1)[1:7] == ['нет данных', '—', '—', '—', '—', 'активен']
+        app.query_one('#tt-filter').value = 'онлайн'
+        await pilot.pause()
+        assert table.row_count == 1

@@ -49,20 +49,29 @@ class ControllerAPI:
             response = await self.http.request(method, path, json=body)
         except httpx.HTTPError:
             raise APIError('Controller недоступен') from None
-        if response.status_code >= 400:
+        if not response.is_success:
             try:
                 payload = response.json()
                 reason = payload.get('reason') if isinstance(payload, dict) else None
             except ValueError:
                 reason = None
-            if reason in REASONS:
+            if isinstance(reason, str) and reason in REASONS:
                 raise APIError(REASONS[reason], status_code=response.status_code)
             raise APIError(f'{MESSAGES.get(response.status_code, "ошибка Controller")} (HTTP {response.status_code})',
                            status_code=response.status_code)
-        return response.json() if response.content else {}
+        try:
+            payload = response.json() if response.content else {}
+        except ValueError:
+            raise APIError('Некорректный ответ Controller') from None
+        if not isinstance(payload, dict):
+            raise APIError('Некорректный ответ Controller')
+        return payload
 
     async def items(self, name: str) -> list[dict]:
-        return (await self.call('GET', f'/api/v1/{name}'))['items']
+        items = (await self.call('GET', f'/api/v1/{name}')).get('items')
+        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+            raise APIError('Некорректный список от Controller')
+        return items
 
     async def squads(self) -> list[dict]:
         return await self.items('remnawave/squads')

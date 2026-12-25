@@ -132,14 +132,18 @@ def create_app(controller=None):
     @app.get('/api/v1/nodes')
     async def nodes(s=Depends(admin)):
         async with s.db.connect() as conn:
-            data = await rows(conn,'SELECT * FROM awg_nodes ORDER BY id')
-            output = []
-            for row in data:
-                deployments = await rows(conn,'SELECT actual FROM awg_deployments WHERE node_id=%s AND actual IS NOT NULL',(row['id'],))
-                online = row['online'] and row['last_seen_at'] is not None and datetime.now(timezone.utc)-row['last_seen_at'] < timedelta(seconds=s.settings.ready_max_age)
-                output.append({'registration':row['registration'],'capabilities':row['capabilities'],'online':online,'last_seen_at':row['last_seen_at'],
-                    'deployments':[d['actual'] for d in deployments]})
-            return {'items':output}
+            data = await rows(conn, """
+                SELECT n.registration, n.capabilities, n.online, n.last_seen_at,
+                       COALESCE(json_agg(d.actual ORDER BY d.id)
+                                FILTER (WHERE d.actual IS NOT NULL), '[]'::json) AS deployments
+                FROM awg_nodes n
+                LEFT JOIN awg_deployments d ON d.node_id = n.id
+                GROUP BY n.id ORDER BY n.id
+            """)
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=s.settings.ready_max_age)
+        for row in data:
+            row['online'] = row['online'] and row['last_seen_at'] is not None and row['last_seen_at'] > cutoff
+        return {'items': data}
 
     @app.post('/api/v1/nodes')
     async def register(value:NodeRegistration,s=Depends(admin)):
@@ -203,13 +207,23 @@ def create_app(controller=None):
         async with s.db.connect() as conn:
             # Users deleted in Remnawave disappear once every node confirmed removal; until then they
             # stay visible as pending removal (e.g. an offline node still holds the peer).
-            return {'items':await rows(conn,"""SELECT p.*,d.node_id,d.profile_id,u.upstream->>'username' AS username,
+            return {'items':await rows(conn,"""SELECT p.id,p.user_id,p.deployment_id,p.present,p.ipv4,p.ipv6,
+                p.rx_total,p.tx_total,p.latest_handshake,p.latest_handshake AS last_activity_at,
+                CASE WHEN NOT p.present OR u.deleted THEN false
+                     WHEN n.online AND p.sample_generation=u.key_generation
+                          AND e.observed_at BETWEEN now() - make_interval(secs => %s) AND now() + interval '5 seconds'
+                     THEN COALESCE(p.sample_handshake >= now() - interval '180 seconds', false)
+                END AS online,
+                d.node_id,d.profile_id,u.upstream->>'username' AS username,
                 u.upstream->>'status' AS user_status,u.deleted AS user_deleted,
                 (t.peer_id IS NOT NULL AND t.acknowledged_at IS NULL) AS removal_pending
                 FROM awg_peers p JOIN awg_deployments d ON d.id=p.deployment_id
+                JOIN awg_nodes n ON n.id=d.node_id
+                LEFT JOIN awg_counter_epochs e ON e.deployment_id=d.id AND e.epoch=p.sample_epoch
+                    AND e.sequence=p.sample_sequence AND NOT e.retired
                 JOIN awg_users u ON u.id=p.user_id LEFT JOIN awg_tombstones t ON t.peer_id=p.id
                 WHERE NOT u.deleted OR (t.peer_id IS NOT NULL AND t.acknowledged_at IS NULL)
-                ORDER BY u.upstream->>'username',p.id""")}
+                ORDER BY u.upstream->>'username',p.id""", (s.settings.ready_max_age,))}
 
     @app.post('/api/v1/users/{user_uuid}/rotate-key',status_code=202)
     async def rotate_key(user_uuid:UUID,s=Depends(admin)):

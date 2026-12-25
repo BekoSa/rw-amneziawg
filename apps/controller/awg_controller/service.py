@@ -286,7 +286,7 @@ class Controller:
                 present.append(PeerSpec(peer_id=peer['id'],user_uuid=peer['user_id'],public_key=peer['public_key'],
                     ipv4_address=peer['ipv4'],ipv6_address=peer['ipv6'],key_generation=peer['key_generation']))
             else:
-                await conn.execute('UPDATE awg_peers SET present=false WHERE id=%s',(peer['id'],))
+                await conn.execute('UPDATE awg_peers SET present=false,sample_epoch=NULL WHERE id=%s',(peer['id'],))
                 await conn.execute('INSERT INTO awg_tombstones(peer_id,public_key) VALUES(%s,%s) ON CONFLICT DO NOTHING',(peer['id'],peer['public_key']))
         tombstones = await rows(conn,'SELECT t.public_key FROM awg_tombstones t JOIN awg_peers p ON p.id=t.peer_id WHERE p.deployment_id=%s ORDER BY t.public_key',(deployment['id'],))
         rotated = await rows(conn,'SELECT public_key FROM awg_revoked_keys WHERE deployment_id=%s',(deployment['id'],))
@@ -370,7 +370,14 @@ class Controller:
                 await conn.execute('''INSERT INTO awg_peer_counters(peer_id,epoch,generation,rx,tx,counter_epoch) VALUES(%s,%s,%s,%s,%s,%s)
                     ON CONFLICT(peer_id,epoch,generation,counter_epoch) DO UPDATE SET rx=EXCLUDED.rx,tx=EXCLUDED.tx''',
                     (traffic.peer_id,snapshot.runtime_epoch,traffic.key_generation,rx,tx,counter_epoch))
-                await conn.execute('UPDATE awg_peers SET rx_total=rx_total+%s,tx_total=tx_total+%s,latest_handshake=%s WHERE id=%s',(drx,dtx,traffic.latest_handshake,traffic.peer_id))
+                handshake = traffic.latest_handshake
+                if handshake and handshake > snapshot.observed_at:
+                    handshake = None
+                await conn.execute('''UPDATE awg_peers SET rx_total=rx_total+%s,tx_total=tx_total+%s,
+                    latest_handshake=GREATEST(latest_handshake,%s),sample_handshake=%s,
+                    sample_epoch=%s,sample_sequence=%s,sample_generation=%s WHERE id=%s''',
+                    (drx, dtx, handshake, handshake, snapshot.runtime_epoch, snapshot.sequence,
+                     traffic.key_generation, traffic.peer_id))
                 if peer['reset_at'] is None or snapshot.observed_at > peer['reset_at']:
                     await conn.execute('UPDATE awg_users SET usage=usage+%s WHERE id=%s',(drx+dtx,peer['user_id']))
 

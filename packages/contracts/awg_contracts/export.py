@@ -33,6 +33,7 @@ def export(destination: Path | None = None):
         ('/v1/trusttunnel/deployments/{deployment_id}/validate', 'post', 'TrustTunnelDesired', 'TrustTunnelValidationResult'),
         ('/v1/trusttunnel/deployments/{deployment_id}/apply', 'put', 'TrustTunnelApplyRequest', 'TrustTunnelActual'),
         ('/v1/trusttunnel/deployments/{deployment_id}/state', 'get', None, 'TrustTunnelActual'),
+        ('/v1/trusttunnel/deployments/{deployment_id}/traffic', 'get', None, 'TrustTunnelTrafficSnapshot'),
         ('/v1/trusttunnel/deployments/{deployment_id}/export', 'post', 'TrustTunnelExportRequest', 'TrustTunnelExportResponse'),
         ('/v1/internal/subscriptions/trusttunnel/material', 'post', 'SubscriptionRequest', 'TrustTunnelMaterial'),
     ]

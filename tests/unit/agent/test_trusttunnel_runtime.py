@@ -13,6 +13,7 @@ def test_ingress_is_raw_tls_no_proxy_header_and_fail_closed():
     config = ingress_config(14443, 80, 443)
     assert 'bind 0.0.0.0:14443' in config and 'bind 0.0.0.0:443' in config
     assert 'req.ssl_alpn acme-tls/1' in config
+    assert 'req.ssl_alpn -m reg (^|,)h2(,|$)' in config
     assert '127.0.0.1:10443' in config and '127.0.0.1:10080' in config
     assert 'send-proxy' not in config and ' ssl ' not in config
     assert 'tcp-request content reject if WAIT_END' in config
@@ -31,7 +32,7 @@ def test_runtime_configs_parse_and_secrets_only_in_private_files(tmp_path):
     assert not vpn['allow_private_network_connections']
     clients = tomllib.loads(files['credentials'].read_text())['client']
     assert clients[0]['password'] == config.clients[0].password.get_secret_value()
-    assert set(vpn['listen_protocols']) == {'http2', 'quic'}
+    assert set(vpn['listen_protocols']) == {'http1', 'http2', 'quic'}
     assert all(path.stat().st_mode & 0o777 == 0o600 for path in files.values())
 
 
@@ -154,3 +155,78 @@ def test_native_hosts_augments_only_exporter_chain_and_removes_private_temp_file
         assert runtime.config['hosts'].read_bytes() == original
         assert certificate.read_bytes() == leaf + intermediate
     assert not path.exists() and not exported_certificate.exists()
+
+
+def test_metrics_address_is_private_and_avoids_existing_listener(tmp_path):
+    import socket
+    from awg_agent.trusttunnel_runtime import write_configuration
+    with socket.socket() as listener:
+        listener.bind(('0.0.0.0', 0))
+        files = write_configuration(tmp_path, desired(), {'certificate_path': 'crt', 'key_path': 'key'})
+        metrics = tomllib.loads(files['vpn'].read_text())['metrics']
+        assert metrics['per_client_metrics'] is True
+        host, port = metrics['address'].split(':')
+        assert host == '127.0.0.1' and int(port) != listener.getsockname()[1]
+
+
+def test_tt_traffic_from_local_clients_is_sanitized_and_epoch_bound(tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from uuid import uuid4
+    from fastapi.testclient import TestClient
+    from awg_contracts import TrustTunnelApplyRequest, trusttunnel_digest
+    from awg_agent.api import create_app
+    from awg_agent.trusttunnel_runtime import TrustTunnelRuntime
+    from tests.unit.agent.test_trusttunnel import service
+    from tests.unit.agent.test_agent import service as awg_service
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            assert self.path == '/clients'
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(b'[{"username":"opaque","ip":"192.0.2.1","sessions":2,'
+                             b'"inbound":123,"outbound":456},{"username":"","sessions":1}]')
+
+    awg = awg_service(tmp_path / 'awg')
+    tt = service(tmp_path / 'tt')
+    profile = desired()
+    tt.apply(TrustTunnelApplyRequest(desired=profile))
+    runtime = tt.runtime
+    runtime.traffic = TrustTunnelRuntime.traffic.__get__(runtime)
+    runtime.lock = threading.RLock()
+    runtime.endpoint = SimpleNamespace(poll=lambda: None)
+    runtime.desired_digest = trusttunnel_digest(profile)
+    path = f'/v1/trusttunnel/deployments/{profile.deployment_id}/traffic'
+    monkeypatch.setenv('HTTP_PROXY', 'http://127.0.0.1:1')
+    try:
+        with TestClient(create_app(awg, trusttunnel=tt)) as client:
+            assert client.get(f'/v1/trusttunnel/deployments/{uuid4()}/traffic').status_code == 404
+            with HTTPServer(('127.0.0.1', 0), Handler) as server:
+                runtime.metrics_port = server.server_port
+                server.timeout = 3
+                worker = threading.Thread(target=server.handle_request)
+                worker.start()
+                response = client.get(path)
+                worker.join()
+            assert response.status_code == 200
+            assert 'opaque' not in response.text and '192.0.2.1' not in response.text and 'secret' not in response.text
+            assert response.json()['runtime_epoch'] == str(runtime.epoch)
+            assert response.json()['peers'] == [dict(peer_id=str(profile.clients[0].peer_id),
+                credential_generation=1, sessions=2, rx_bytes=456, tx_bytes=123)]
+            for invalid in [[], [{'username': 'opaque', 'sessions': 'secret', 'inbound': 0, 'outbound': 0}]]:
+                monkeypatch.setattr('awg_agent.trusttunnel_runtime.read_clients', lambda port: invalid)
+                response = client.get(path)
+                assert response.status_code == 503 and 'secret' not in response.text
+
+            def restart(port):
+                runtime.epoch = uuid4()
+                return [dict(username='opaque', sessions=0, inbound=123, outbound=456)]
+
+            monkeypatch.setattr('awg_agent.trusttunnel_runtime.read_clients', restart)
+            assert client.get(path).status_code == 503
+            runtime.desired_digest = 'a' * 64
+            assert client.get(path).status_code == 503
+    finally:
+        tt.close()
+        awg.close()

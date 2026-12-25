@@ -1,7 +1,7 @@
 """Node resource controls; profile endpoints remain the source of listener allocations."""
 from copy import deepcopy
 
-from textual import on
+from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -29,7 +29,7 @@ class NodeResourcesScreen(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(classes='dialog'):
-            yield Label('Управление нодой · ' + self.node_name, classes='title')
+            yield Label('Управление нодой · ' + self.node_name, classes='title', markup=False)
             with VerticalScroll(classes='form'):
                 yield Static('Загрузка…', id='resource-summary', markup=False)
                 yield Label('Установленные протоколы · выберите включённые')
@@ -44,11 +44,16 @@ class NodeResourcesScreen(ModalScreen[bool]):
                 yield Button('Проверить', id='resource-validate', disabled=True)
                 yield Button('Применить', id='resource-apply', disabled=True, variant='success')
 
-    async def on_mount(self):
-        await self.refresh_resources()
+    def on_mount(self):
+        self.run_worker(self.refresh_resources(), group='resources', exclusive=True)
 
     async def refresh_resources(self):
         self.loading = True
+        self.edit_revision += 1
+        self.resources = {}
+        self.query_one('#resource-summary', Static).update('Загрузка…')
+        self.query_one('#resource-bindings', Static).update('')
+        self.query_one('#resource-status', Static).update('')
         self.validated_plan = None
         self.query_one('#resource-apply', Button).disabled = True
         self.query_one('#resource-validate', Button).disabled = True
@@ -116,44 +121,56 @@ class NodeResourcesScreen(ModalScreen[bool]):
         self.query_one('#resource-status', Static).update('План после применения (из профилей):\n' + text)
 
     @on(SelectionList.SelectedChanged, '#resource-protocols')
-    async def edited(self):
-        if not self.loading:
+    def edited(self):
+        if not self.loading and self.resources.get('managed'):
             self.edit_revision += 1
-            edit_revision = self.edit_revision
             self.validated_plan = None
             self.query_one('#resource-apply', Button).disabled = True
             self.query_one('#resource-validate', Button).disabled = True
             self.render_plan()
-            try:
-                preview = await self.api.node_resources(self.node_id,
-                    list(self.query_one('#resource-protocols', SelectionList).selected))
-                if edit_revision == self.edit_revision:
-                    self.resources['desired'] = preview.get('desired')
-                    self.query_one('#resource-validate', Button).disabled = not bool(preview.get('desired'))
-                    self.render_plan()
-            except APIError as error:
+            self.preview(self.edit_revision, list(self.query_one('#resource-protocols', SelectionList).selected))
+
+    @work(group='resources', exclusive=True)
+    async def preview(self, edit_revision, protocols):
+        try:
+            preview = await self.api.node_resources(self.node_id, protocols)
+        except APIError as error:
+            if edit_revision == self.edit_revision:
                 self.query_one('#resource-status', Static).update(str(error))
+            return
+        if edit_revision == self.edit_revision:
+            self.resources['desired'] = preview.get('desired')
+            self.query_one('#resource-validate', Button).disabled = not bool(preview.get('desired'))
+            self.render_plan()
 
     @on(Button.Pressed, '#resource-close')
     def close_screen(self):
         self.dismiss(False)
 
     @on(Button.Pressed, '#resource-refresh')
-    async def reload(self):
-        if not self.busy:
-            await self.refresh_resources()
+    def reload(self):
+        if not self.busy and not self.loading:
+            self.loading = True
+            self.run_worker(self.refresh_resources(), group='resources', exclusive=True)
 
     @on(Button.Pressed, '#resource-validate')
-    async def validate(self):
-        if self.busy:
+    def validate(self):
+        if self.busy or self.loading or self.query_one('#resource-validate', Button).disabled:
             return
         self.busy = True
-        plan, edit_revision = self.plan(), self.edit_revision
         self.validated_plan = None
+        self.query_one('#resource-validate', Button).disabled = True
         self.query_one('#resource-apply', Button).disabled = True
+        self.query_one('#resource-status', Static).update('Проверка…')
+        self.check_plan(self.plan(), self.edit_revision)
+
+    @work(group='validation')
+    async def check_plan(self, plan, edit_revision):
         try:
             result = await self.api.validate_node_resources(self.node_id, plan)
-            if result.get('valid') and edit_revision == self.edit_revision:
+            if edit_revision != self.edit_revision:
+                return
+            if result.get('valid'):
                 self.validated_plan = plan
                 self.query_one('#resource-apply', Button).disabled = False
                 text = 'Проверка пройдена. Apply повторно проверит занятость портов.'
@@ -161,13 +178,16 @@ class NodeResourcesScreen(ModalScreen[bool]):
                 text = 'Проверка не пройдена: ' + ', '.join(issue['code'] for issue in result.get('issues', []))
             self.query_one('#resource-status', Static).update(text)
         except APIError as error:
-            self.query_one('#resource-status', Static).update(str(error))
+            if edit_revision == self.edit_revision:
+                self.query_one('#resource-status', Static).update(str(error))
         finally:
             self.busy = False
+            if self.is_current and edit_revision == self.edit_revision:
+                self.query_one('#resource-validate', Button).disabled = False
 
     @on(Button.Pressed, '#resource-apply')
     async def apply(self):
-        if self.busy or self.validated_plan is None or self.validated_plan != self.plan():
+        if self.busy or self.loading or self.validated_plan is None or self.validated_plan != self.plan():
             return
         self.busy = True
         self.query_one('#resource-apply', Button).disabled = True

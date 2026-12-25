@@ -21,6 +21,7 @@ from .db import LOCK_ID
 from .managed_node import NODE_LOCK_ID
 
 TT_LOCK_ID = 472319814
+TT_RECONCILE_LOCK_ID = 472319816
 log = logging.getLogger(__name__)
 
 
@@ -205,6 +206,9 @@ class TrustTunnelController:
                 await conn.execute('''INSERT INTO tt_peers(id,user_id,deployment_id,credential_generation)
                     VALUES(%s,%s,%s,%s)''', (peer['id'], user_id, deployment['id'], credential['credential_generation']))
             else:
+                if not peer['present']:
+                    # The former session predates this grant, even when the key is unchanged.
+                    await conn.execute('UPDATE tt_peer_traffic SET online=NULL WHERE peer_id=%s', (peer['id'],))
                 await conn.execute('UPDATE tt_peers SET present=true,credential_generation=%s WHERE id=%s',
                                    (credential['credential_generation'], peer['id']))
                 await conn.execute('DELETE FROM tt_tombstones WHERE peer_id=%s', (peer['id'],))
@@ -233,6 +237,89 @@ class TrustTunnelController:
         await conn.execute('''INSERT INTO tt_revisions(deployment_id,revision,digest,encrypted_desired)
             VALUES(%s,%s,%s,%s)''', (deployment['id'], desired.revision, digest, encrypted))
 
+    async def _poll_traffic(self, conn):
+        """Read the outgoing runtime before changes to credentials or ingress.
+
+        TT_RECONCILE_LOCK_ID serializes writers. Bound the entire poll, without
+        holding TT_LOCK_ID across telemetry calls or affecting readiness.
+        """
+        poll = getattr(self.agents, 'trusttunnel_traffic', None)
+        if poll is None:
+            return
+        deployments = await rows(conn, '''SELECT d.id,n.registration FROM tt_deployments d
+            JOIN awg_nodes n ON n.id=d.node_id WHERE d.encrypted_desired IS NOT NULL''')
+        limit = asyncio.Semaphore(8)
+        snapshots = []
+
+        async def fetch(row):
+            async with limit:
+                try:
+                    snapshot = await poll(NodeRegistration.model_validate(row['registration']), row['id'])
+                    if snapshot is not None and snapshot.deployment_id == row['id']:
+                        snapshots.append(snapshot)
+                except Exception:
+                    # Optional statistics must never suppress lifecycle changes.
+                    return
+
+        try:
+            async with asyncio.timeout(2):
+                await asyncio.gather(*(fetch(row) for row in deployments))
+        except TimeoutError:
+            pass
+        for snapshot in snapshots:
+            try:
+                async with conn.transaction():
+                    await self._record_traffic(conn, snapshot)
+            except Exception as failure:
+                log.warning('trusttunnel traffic storage failed error=%s', type(failure).__name__)
+
+    async def _record_traffic(self, conn, snapshot):
+        now = datetime.now(timezone.utc)
+        observed = snapshot.observed_at
+        if not now - timedelta(seconds=self.settings.ready_max_age) <= observed <= now + timedelta(seconds=5):
+            return
+        deployment, epoch = snapshot.deployment_id, snapshot.runtime_epoch
+        latest = await one(conn, '''SELECT runtime_epoch,observed_at FROM tt_traffic_epochs
+            WHERE deployment_id=%s ORDER BY observed_at DESC LIMIT 1''', (deployment,))
+        if latest and observed <= latest['observed_at']:
+            return
+        if latest and latest['runtime_epoch'] == epoch:
+            await conn.execute('''UPDATE tt_traffic_epochs SET observed_at=%s
+                WHERE deployment_id=%s AND runtime_epoch=%s''', (observed, deployment, epoch))
+        elif not await one(conn, '''INSERT INTO tt_traffic_epochs VALUES(%s,%s,%s)
+                ON CONFLICT DO NOTHING RETURNING runtime_epoch''', (deployment, epoch, observed)):
+            return  # retired epoch
+        # The agent reports absolute counters. Keep a high-water mark within
+        # each runtime and add only its positive deltas to lifetime totals.
+        await conn.execute('''
+            WITH samples AS (
+                SELECT s.*, t.last_activity_at, t.rx_total, t.tx_total,
+                       COALESCE(t.rx_bytes,0) AS old_rx, COALESCE(t.tx_bytes,0) AS old_tx,
+                       t.runtime_epoch IS DISTINCT FROM %s AS restarted
+                FROM jsonb_to_recordset(%s) AS s(peer_id uuid, credential_generation integer,
+                    sessions numeric, rx_bytes numeric, tx_bytes numeric)
+                JOIN tt_peers p ON p.id=s.peer_id AND p.credential_generation=s.credential_generation
+                LEFT JOIN tt_peer_traffic t ON t.peer_id=p.id
+                WHERE p.deployment_id=%s
+            ), deltas AS (
+                SELECT *, CASE WHEN restarted THEN rx_bytes ELSE greatest(rx_bytes-old_rx,0) END AS rx,
+                          CASE WHEN restarted THEN tx_bytes ELSE greatest(tx_bytes-old_tx,0) END AS tx
+                FROM samples
+            )
+            INSERT INTO tt_peer_traffic(peer_id,runtime_epoch,credential_generation,observed_at,
+                online,last_activity_at,rx_bytes,tx_bytes,rx_total,tx_total)
+            SELECT peer_id,%s,credential_generation,%s,sessions>0,
+                   CASE WHEN sessions>0 OR rx+tx>0 THEN %s ELSE last_activity_at END,
+                   CASE WHEN restarted THEN rx ELSE old_rx+rx END,
+                   CASE WHEN restarted THEN tx ELSE old_tx+tx END,
+                   COALESCE(rx_total,0)+rx,COALESCE(tx_total,0)+tx FROM deltas
+            ON CONFLICT (peer_id) DO UPDATE SET
+                runtime_epoch=excluded.runtime_epoch, credential_generation=excluded.credential_generation,
+                observed_at=excluded.observed_at, online=excluded.online, last_activity_at=excluded.last_activity_at,
+                rx_bytes=excluded.rx_bytes, tx_bytes=excluded.tx_bytes,
+                rx_total=excluded.rx_total, tx_total=excluded.tx_total
+        ''', (epoch, Jsonb([p.model_dump(mode='json') for p in snapshot.peers]), deployment, epoch, observed, observed))
+
     async def reconcile(self, snapshot):
         """Use the authoritative cache committed by the existing controller.
 
@@ -242,10 +329,14 @@ class TrustTunnelController:
         cache facts. Cache lifecycle writes use the same TT serialization lock.
         """
         async with self.db.connect(autocommit=True) as conn:
-            acquired = await one(conn, 'SELECT pg_try_advisory_lock(%s) AS acquired', (TT_LOCK_ID,))
+            # Coalesce duplicate reconciles, but queue the winner behind active
+            # subscription readers so a busy gateway cannot starve polling.
+            acquired = await one(conn, 'SELECT pg_try_advisory_lock(%s) AS acquired', (TT_RECONCILE_LOCK_ID,))
             if not acquired['acquired']:
                 return
             try:
+                await self._poll_traffic(conn)
+                await conn.execute('SELECT pg_advisory_lock(%s)', (TT_LOCK_ID,))
                 async with conn.transaction():
                     snapshot = {row['id']:User.model_validate(row['upstream']) for row in
                         await rows(conn, 'SELECT id,upstream FROM awg_users WHERE NOT deleted')}
@@ -262,6 +353,7 @@ class TrustTunnelController:
                     await self._deliver(conn, deployment)
             finally:
                 await conn.execute('SELECT pg_advisory_unlock(%s)', (TT_LOCK_ID,))
+                await conn.execute('SELECT pg_advisory_unlock(%s)', (TT_RECONCILE_LOCK_ID,))
 
     async def reconcile_cached(self):
         """Use only known cache facts during outages; absence is never inferred."""
@@ -405,7 +497,7 @@ class TrustTunnelController:
 
     async def _material_for_user(self, user, *, native_format=None, peer_id=None):
         async with self.db.connect() as conn:
-            await conn.execute('SELECT pg_advisory_xact_lock(%s)', (TT_LOCK_ID,))
+            await conn.execute('SELECT pg_advisory_xact_lock_shared(%s)', (TT_LOCK_ID,))
             candidates = await self._material_candidates(conn, user, peer_id)
         if not native_format or not candidates:
             return TrustTunnelMaterial(user_uuid=user.user_uuid, entries=[c[0] for c in candidates])
@@ -451,7 +543,7 @@ class TrustTunnelController:
         previous = {candidate[0].peer_id: candidate for candidate in candidates}
         output = []
         async with self.db.connect() as conn:
-            await conn.execute('SELECT pg_advisory_xact_lock(%s)', (TT_LOCK_ID,))
+            await conn.execute('SELECT pg_advisory_xact_lock_shared(%s)', (TT_LOCK_ID,))
             for candidate in await self._material_candidates(conn, user, peer_id):
                 entry = candidate[0]
                 if previous.get(entry.peer_id) == candidate:
@@ -472,10 +564,19 @@ class TrustTunnelController:
         async with self.db.connect() as conn:
             return {'items':await rows(conn, '''SELECT p.*,d.node_id,d.profile_id,c.username AS credential_username,
                 u.upstream->>'username' AS username,u.upstream->>'status' AS user_status,u.deleted AS user_deleted,
+                stats.rx_total,stats.tx_total,stats.last_activity_at,
+                CASE WHEN p.present AND NOT u.deleted AND stats.credential_generation=p.credential_generation
+                    AND stats.credential_generation=c.credential_generation
+                    AND stats.observed_at >= now() - make_interval(secs => %s)
+                    AND stats.observed_at=latest.observed_at AND stats.runtime_epoch=latest.runtime_epoch
+                    THEN stats.online END AS online,
                 (t.peer_id IS NOT NULL AND t.acknowledged_at IS NULL) AS removal_pending
                 FROM tt_peers p JOIN tt_deployments d ON d.id=p.deployment_id
                 JOIN awg_users u ON u.id=p.user_id JOIN tt_credentials c ON c.user_id=p.user_id
+                LEFT JOIN tt_peer_traffic stats ON stats.peer_id=p.id
+                LEFT JOIN LATERAL (SELECT runtime_epoch,observed_at FROM tt_traffic_epochs
+                    WHERE deployment_id=d.id ORDER BY observed_at DESC LIMIT 1) latest ON true
                 LEFT JOIN tt_tombstones t ON t.peer_id=p.id
                 WHERE (%s::uuid IS NULL OR d.profile_id=%s)
                 AND (NOT u.deleted OR (t.peer_id IS NOT NULL AND t.acknowledged_at IS NULL)) ORDER BY p.id''',
-                (profile_id,profile_id))}
+                (self.settings.ready_max_age,profile_id,profile_id))}

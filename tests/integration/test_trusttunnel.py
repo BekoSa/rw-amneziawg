@@ -4,6 +4,7 @@ import time
 from uuid import uuid4
 import httpx
 import pytest
+from awg_contracts import TrustTunnelTrafficSnapshot
 
 pytestmark = [pytest.mark.network, pytest.mark.integration,
     pytest.mark.skipif(os.environ.get('TT_LAB') != '1', reason='isolated TT lab required')]
@@ -56,6 +57,19 @@ def configure(snapshot, quic=False, password=None):
 def assert_payload():
     result = call(CLIENT, '/probe')
     assert result == {'http': True, 'udp': True}, str((result, call(CLIENT, '/diagnostic')))
+
+
+def live_traffic_epoch(snapshot):
+    # Staging permits observation of the running endpoint without authorizing publication.
+    # Strict validation also rejects leaked client IPs, usernames and credentials.
+    result = call(SERVER, '/traffic', {'id': snapshot['deployment_id']})
+    traffic = TrustTunnelTrafficSnapshot.model_validate(result)
+    assert str(traffic.deployment_id) == snapshot['deployment_id']
+    peer, = traffic.peers
+    assert str(peer.peer_id) == snapshot['clients'][0]['peer_id']
+    assert peer.credential_generation == snapshot['clients'][0]['credential_generation']
+    assert peer.sessions > 0 and peer.rx_bytes > 0 and peer.tx_bytes > 0
+    return traffic.runtime_epoch
 
 
 @pytest.mark.parametrize('method,domain', [('http-01', 'vpn.tt.test'), ('tls-alpn-01', 'alpn.tt.test'), ('auto', 'vpn.tt.test')])
@@ -115,6 +129,8 @@ def test_real_challenges_tcp_udp_rotation_renewal_and_recovery(method, domain):
     assert recovered['certificate_generation'] == renewed['certificate_generation']
     assert_payload()
     call(CLIENT, '/session/open', {'id': 'revoke'})
+    assert call(CLIENT, '/session/probe', {'id': 'revoke'})['alive']
+    original_epoch = live_traffic_epoch(snapshot)
     snapshot['revision'] = 2
     snapshot['clients'][0]['password'] = 'rotated-only-' + 'r' * 43
     snapshot['clients'][0]['credential_generation'] = 2
@@ -123,6 +139,9 @@ def test_real_challenges_tcp_udp_rotation_renewal_and_recovery(method, domain):
     assert call(CLIENT, '/probe') == {'http': False, 'udp': False}
     configure(snapshot)
     assert_payload()
+    call(CLIENT, '/session/open', {'id': 'rotated'})
+    assert call(CLIENT, '/session/probe', {'id': 'rotated'})['alive']
+    assert live_traffic_epoch(snapshot) != original_epoch
     snapshot['revision'] = 3
     snapshot['clients'] = []
     apply(snapshot, 2)

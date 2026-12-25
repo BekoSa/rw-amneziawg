@@ -11,13 +11,14 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Select, SelectionList, Static, TextArea
 
 from .api import APIError, ControllerAPI
+from .editor import ProfileEditor
 
 
 def field(label, control):
     return Vertical(Label(label), control, classes='field')
 
 
-class TrustTunnelProfileScreen(ModalScreen[bool]):
+class TrustTunnelProfileScreen(ProfileEditor):
     BINDINGS = [Binding('escape', 'dismiss(False)', 'Закрыть')]
 
     def __init__(self, api: ControllerAPI, nodes, squads, profile=None):
@@ -33,11 +34,16 @@ class TrustTunnelProfileScreen(ModalScreen[bool]):
         p = self.initial
         tls, endpoint = p.get('tls', {}), p.get('endpoint', {})
         node_ids = p.get('node_ids') or []
-        selected = node_ids[0] if node_ids else (self.nodes[0]['registration']['node_id'] if len(self.nodes) == 1 else Select.NULL)
+        selected = node_ids[0] if node_ids else Select.NULL
+        if not p and len(self.nodes) == 1:
+            selected = self.nodes[0]['registration']['node_id']
+        if not any(n['registration']['node_id'] == selected for n in self.nodes):
+            selected = Select.NULL
+            self.saved = False
         chosen = p.get('access', {}).get('squad_ids', [])
         squads = [(f'{s["name"]} · {s["members"]} польз.', s['uuid'], s['uuid'] in chosen) for s in self.squads]
         with Vertical(classes='dialog'):
-            yield Label('TrustTunnel · ' + p.get('name', 'новый профиль'), classes='title')
+            yield Label('TrustTunnel · ' + p.get('name', 'новый профиль'), classes='title', markup=False)
             with VerticalScroll(classes='form'):
                 yield field('Название в подписке', Input(p.get('name', ''), id='name'))
                 yield field('Одна нода (требуется capability trusttunnel 1.0)',
@@ -99,7 +105,6 @@ class TrustTunnelProfileScreen(ModalScreen[bool]):
     def close_screen(self):
         self.dismiss(False)
 
-    @on(Button.Pressed, '#save')
     async def save(self):
         self.digest = None
         self.query_one('#apply', Button).disabled = True
@@ -116,10 +121,8 @@ class TrustTunnelProfileScreen(ModalScreen[bool]):
         if revision != self.edit_revision:
             return
         self.saved = True
-        self.query_one('#validate', Button).disabled = False
         self.status('Черновик сохранён. Работающий туннель не изменён — выполните проверку.')
 
-    @on(Button.Pressed, '#validate')
     async def validate(self):
         if not self.saved:
             return
@@ -135,13 +138,11 @@ class TrustTunnelProfileScreen(ModalScreen[bool]):
             return
         if result.get('valid') and result.get('draft_digest'):
             self.digest = result['draft_digest']
-            self.query_one('#apply', Button).disabled = False
             self.status('Проверка пройдена Agent. Можно применять.')
         else:
             codes = [i['code'] for r in result.get('results', []) for i in r.get('issues', [])]
             self.status('Проверка не пройдена: ' + ('; '.join(codes) or 'нода недоступна'))
 
-    @on(Button.Pressed, '#apply')
     async def apply(self):
         if not self.saved or self.digest is None:
             return
@@ -157,16 +158,18 @@ class TrustTunnelExportScreen(ModalScreen[None]):
     """Credential-bearing output is shown only after an explicit export request."""
     BINDINGS = [Binding('escape', 'close_export', 'Закрыть')]
 
-    def __init__(self, api: ControllerAPI, peer_id: str):
+    def __init__(self, api: ControllerAPI, peer_id: str, identity: str):
         super().__init__()
         self.api, self.peer_id = api, peer_id
+        self.identity = identity
         self.exported_format = None
 
     def compose(self) -> ComposeResult:
         with Vertical(classes='dialog'):
             yield Label('TrustTunnel · native export', classes='title')
             with VerticalScroll(classes='form'):
-                yield Static('Экспорт содержит credentials пользователя. Показывается только по нажатию «Экспортировать».', markup=False)
+                yield Static(self.identity, id='export-identity', markup=False)
+                yield Static('Экспорт содержит данные доступа пользователя. Показывается только по нажатию «Экспортировать».', markup=False)
                 yield field('Формат', Select([('Native deep-link', 'deeplink'), ('CLI TOML', 'toml')],
                                             value='deeplink', allow_blank=False, id='format'))
                 yield field('Выделите результат мышью, чтобы скопировать',

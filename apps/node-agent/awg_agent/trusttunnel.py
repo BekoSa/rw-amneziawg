@@ -215,6 +215,21 @@ class TrustTunnelService:
             return self._actual(desired, record, state=state, applied=previous.applied_revision,
                                 healthy=healthy, error=previous.error, effective=effective)
 
+    def traffic(self, identifier):
+        with self.lock:
+            record = self._load(identifier)
+            if record is None:
+                raise KeyError('unknown deployment')
+            if not record.get('effective') or record['phase'] not in ('ready', 'degraded'):
+                raise RuntimeError('TrustTunnel is not running')
+            try:
+                effective = TrustTunnelDesired.model_validate(record['effective'])
+            except ValueError:
+                raise RuntimeError('Invalid TrustTunnel state') from None
+            if effective.deployment_id != identifier or effective.node_id != self.node_id:
+                raise RuntimeError('TrustTunnel identity mismatch')
+        return self.runtime.traffic(effective)
+
     def export(self, identifier, peer_id, format):
         with self.lock:
             if format not in ('deeplink', 'toml'):

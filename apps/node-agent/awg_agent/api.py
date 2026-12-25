@@ -73,6 +73,10 @@ def create_app(service, trusttunnel=None, node_resources=None):
         def tt_state(identifier: UUID):
             return invoke(trusttunnel.state, identifier)
 
+        @app.get('/v1/trusttunnel/deployments/{identifier}/traffic')
+        def tt_traffic(identifier: UUID):
+            return invoke(trusttunnel.traffic, identifier)
+
         @app.post('/v1/trusttunnel/deployments/{identifier}/export')
         def tt_export(identifier: UUID, request: TrustTunnelExportRequest):
             # Management transport mTLS authorization precedes this explicit secret reveal.

@@ -58,8 +58,9 @@ async def test_overview_and_peer_states(app):
         assert 'Ноды READY: 1 / 1' in summary and 'Активные пользователи AWG: 1' in summary
         table = app.query_one('#peers-table', DataTable)
         rows = [table.get_row_at(i) for i in range(table.row_count)]
-        assert rows[0][:3] == ['alice', 'активен', '10.8.0.2'] and rows[0][4] == '1.0 MiB'
-        assert rows[1][1] == 'отключён'
+        assert str(rows[0][0]) == 'alice' and rows[0][6] == 'активен' and str(rows[0][7]) == '10.8.0.2'
+        assert rows[0][4] == '1.0 MiB'
+        assert rows[1][6] == 'отключён'
 
 
 @pytest.mark.asyncio
@@ -120,6 +121,9 @@ async def test_rotate_key_for_selected_user(app):
         app.query_one('#tabs').active = 'peers'
         await pilot.pause()
         await pilot.press('k')
+        await pilot.pause()
+        assert not any('rotate' in path for _, path, _ in app.fake.calls)
+        app.screen.query_one('#confirm').press()
         await pilot.pause()
         assert ('POST', 'users/u1/rotate-key', None) in app.fake.calls
 
@@ -251,3 +255,267 @@ async def test_choosing_a_node_fills_endpoint_address_and_port(app):
         await pilot.pause()
         assert screen.query_one('#host', Input).value == '203.0.113.9'
         assert screen.query_one('#port', Input).value == '31337'
+
+
+@pytest.mark.parametrize('response', [
+    httpx.Response(200, text='<html>secret</html>'),
+    httpx.Response(302, headers={'location': '/login'}),
+    httpx.Response(200, json={'items': None}),
+    httpx.Response(200, json={'items': ['secret']}),
+    httpx.Response(500, json={'reason': ['secret']}),
+])
+async def test_bad_controller_response_is_safe_api_error(response):
+    from awg_tui.api import APIError, ControllerAPI
+    api = ControllerAPI('http://controller', 'admin', transport=httpx.MockTransport(lambda request: response))
+    try:
+        with pytest.raises(APIError) as error:
+            await api.items('peers')
+        assert 'secret' not in str(error.value)
+    finally:
+        await api.close()
+
+
+async def test_refresh_failure_keeps_rows_and_actions_in_sync(app):
+    from awg_tui.api import APIError
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        app.query_one('#tabs').active = 'peers'
+        original = app.api.items
+
+        async def fail_last(name):
+            if name == 'errors':
+                raise APIError('offline')
+            return await original(name)
+
+        app.api.items = fail_last
+        app.fake.data['peers'] = []
+        await app.load().wait()
+        assert app.query_one('#peers-table').row_count == 2
+        assert [peer['id'] for peer in app.data['peers']] == ['p1', 'p2']
+
+
+async def test_refresh_preserves_selected_peer_when_counters_change(app):
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        table = app.query_one('#peers-table')
+        table.move_cursor(row=1)
+        app.fake.data['peers'][0]['rx_total'] = '4096'
+        await app.load().wait()
+        assert table.get_row_at(0)[4] == '4.0 KiB'
+        assert table.cursor_row == 1
+
+
+async def test_timer_does_not_cancel_slow_refresh(app):
+    import asyncio
+    app.refresh_seconds = 0.1
+    original = app.api.items
+    calls = []
+    release = asyncio.Event()
+
+    async def slow_items(name):
+        calls.append(name)
+        await release.wait()
+        return await original(name)
+
+    app.api.items = slow_items
+    async with app.run_test(size=(140, 40)) as pilot:
+        try:
+            await pilot.pause(0.35)
+            assert sorted(calls) == sorted(app.data)
+        finally:
+            release.set()
+        await pilot.pause()
+        assert app.query_one('#peers-table').row_count == 2
+
+
+async def test_slow_squads_does_not_block_navigation_or_open_stale_dialog(app):
+    import asyncio
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_squads():
+        started.set()
+        await release.wait()
+        return []
+
+    app.api.squads = slow_squads
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        try:
+            await asyncio.wait_for(app.action_new(), 1)
+            await asyncio.wait_for(started.wait(), 1)
+            app.query_one('#tabs').active = 'nodes'
+        finally:
+            release.set()
+        await pilot.pause()
+        assert app.screen is app.default_screen
+
+
+async def test_empty_squads_save_shows_error_instead_of_crash(app):
+    app.fake.data['remnawave/squads'] = []
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        await pilot.press('n')
+        await pilot.pause()
+        app.screen.query_one('#save').press()
+        await pilot.pause()
+        assert 'Не сохранено' in str(app.screen.query_one('#status').render())
+        assert not app.fake.profiles
+
+
+@pytest.mark.parametrize('version', ['1.0', 'old-2'])
+async def test_edit_legacy_profile_with_removed_node(app, version):
+    from textual.widgets import Select
+    app.fake.profiles = [{'id': 'legacy', 'draft': {'name': '[bold]Legacy[/]', 'profile_id': 'legacy',
+        'protocol': {'version': version, 'parameters': {}}, 'endpoint': {'host': 'old', 'port': 41000},
+        'network': {'ipv4_pool': '10.8.0.0/24'}, 'access': {'squad_ids': []}, 'node_ids': ['removed']}}]
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        app.query_one('#tabs').active = 'profiles'
+        await pilot.pause()
+        await pilot.press('e')
+        await pilot.pause()
+        screen = app.screen
+        assert screen.query_one('#version').value == version
+        assert '[bold]Legacy[/]' in str(screen.query_one('.title').render())
+        assert screen.query_one('#node').value is Select.NULL
+        assert screen.query_one('#validate').disabled
+
+
+async def test_repeated_save_submits_once_during_slow_request(app):
+    import asyncio
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def slow_save(draft):
+        calls.append(draft)
+        started.set()
+        await release.wait()
+
+    app.api.save_profile = slow_save
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        await pilot.press('n')
+        await pilot.pause()
+        screen = app.screen
+        save = screen.query_one('#save')
+        save.press()
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            save.press()
+            assert save.disabled
+        finally:
+            release.set()
+        await pilot.pause()
+        assert len(calls) == 1
+        assert not save.disabled
+
+
+async def test_slow_apply_locks_form_and_cannot_be_submitted_twice(app):
+    import asyncio
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def slow_apply(profile_id, digest):
+        calls.append((profile_id, digest))
+        started.set()
+        await release.wait()
+
+    app.api.apply_profile = slow_apply
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        await pilot.press('n')
+        await pilot.pause()
+        screen = app.screen
+        for button in ('save', 'validate'):
+            screen.query_one('#' + button).press()
+            await pilot.pause()
+        apply = screen.query_one('#apply')
+        apply.press()
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            apply.press()
+            assert screen.query_one('.form').disabled
+        finally:
+            release.set()
+        await pilot.pause()
+        assert len(calls) == 1
+        assert app.screen is app.default_screen
+
+
+async def test_peer_search_and_cancel_rotation(app):
+    app.fake.data['peers'][1]['node_id'] = app.fake.data['nodes'][0]['registration']['node_id']
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        app.query_one('#tabs').active = 'peers'
+        await pilot.pause()
+        await pilot.press('slash', 'd', 'e', 'minus', '1', 'enter')
+        table = app.query_one('#peers-table')
+        assert table.has_focus and table.row_count == 1
+        assert str(table.get_row_at(0)[0]) == 'bob'
+        await pilot.press('k')
+        await pilot.pause()
+        assert 'u2' in str(app.screen.query_one('#identity').render())
+        await pilot.press('escape')
+        await pilot.pause()
+        assert app.screen is app.default_screen
+        assert not any('rotate' in path for _, path, _ in app.fake.calls)
+        await pilot.press('escape')
+        assert table.row_count == 2
+        assert table.cursor_row == 1
+
+
+async def test_node_selection_follows_id_and_status_recovers(app):
+    from awg_tui.api import APIError
+    app.fake.data['nodes'].append(dict(registration=dict(name='east', node_id='n2'), online=False, deployments=[]))
+    async with app.run_test(size=(90, 26)) as pilot:
+        await pilot.pause()
+        table = app.query_one('#nodes-table')
+        table.move_cursor(row=1)
+        original = app.api.items
+
+        async def offline(name):
+            raise APIError('offline')
+
+        app.api.items = offline
+        await app.load().wait()
+        status = app.query_one('#connection')
+        assert status.has_class('stale') and 'Данные на' in str(status.render())
+        app.api.items = original
+        app.fake.data['nodes'].reverse()
+        await app.load().wait()
+        assert not status.has_class('stale')
+        assert table.cursor_row == 0 and str(table.get_row_at(0)[0]) == 'east'
+
+
+async def test_live_stats_filter_and_controller_failure(app):
+    from awg_tui.api import APIError
+    from awg_tui.app import when
+
+    stamp = '2026-04-04T20:00:00Z'
+    app.fake.data['peers'][0].update(online=True, last_activity_at=stamp, rx_total='1024', tx_total='2048')
+    app.fake.data['peers'][1].update(online=False, rx_total=None, tx_total=None)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        app.query_one('#tabs').active = 'peers'
+        await pilot.pause()
+        table = app.query_one('#peers-table')
+        assert table.get_row_at(0)[1:6] == ['онлайн', when(stamp), '3.0 KiB', '1.0 KiB', '2.0 KiB']
+        assert table.get_row_at(1)[1:6] == ['офлайн', '—', '—', '—', '—']
+        search = app.query_one('#peer-filter')
+        search.value = 'Онлайн'
+        await pilot.pause()
+        assert table.row_count == 1
+        original = app.api.items
+
+        async def offline(name):
+            raise APIError('offline')
+
+        app.api.items = offline
+        await app.load().wait()
+        assert table.row_count == 0
+        search.value = 'нет данных'
+        await pilot.pause()
+        assert table.row_count == 2 and table.get_row_at(0)[3] == '3.0 KiB'
+        app.api.items = original
+        await app.load().wait()
+        assert table.row_count == 0

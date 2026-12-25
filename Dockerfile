@@ -8,5 +8,6 @@ RUN pip install --no-cache-dir -c requirements.lock -r requirements.txt \
     && useradd --uid 10001 --gid 10001 --no-create-home awg
 COPY packages /workspace/packages
 COPY apps /workspace/apps
+RUN chmod -R a+rX /workspace/packages /workspace/apps
 USER 10001:10001
 EXPOSE 8080

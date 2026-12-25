@@ -114,6 +114,7 @@ async def test_tt_agent_wire_uses_real_password_and_typed_missing_state():
         assert (await client.trusttunnel_validate(registration, desired)).valid
         actual = await client.trusttunnel_state(registration, desired.deployment_id)
         assert isinstance(actual, TrustTunnelActual) and actual.applied_revision is None
+        assert await client.trusttunnel_traffic(registration, desired.deployment_id) is None
     finally:
         await client.close()
 
@@ -186,6 +187,9 @@ async def activate(c, p):
 async def test_tt_stable_credentials_encrypted_desired_and_rotation(setup_tt):
     c, upstream, agent, p = setup_tt
     await activate(c, p)
+    peers = (await c.trusttunnel.peers(p.profile_id))['items']
+    assert len(peers) == 1 and peers[0]['username'] == 'alice'
+    assert peers[0]['user_id'] == upstream.current.user_uuid
     first = await c.trusttunnel.material('stock-token')
     assert len(first.entries) == 1
     password = first.entries[0].password.get_secret_value()
@@ -442,3 +446,113 @@ async def test_tt_native_export_rechecks_rotation_after_network_io(setup_tt):
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_tt_material_readers_can_overlap_both_export_phases(setup_tt):
+    import asyncio
+    from awg_controller.trusttunnel import TT_LOCK_ID
+
+    c, _, _, p = setup_tt
+    await activate(c, p)
+    async with c.db.connect() as reader:
+        await reader.execute('SELECT pg_advisory_xact_lock_shared(%s)', (TT_LOCK_ID,))
+        result = await asyncio.wait_for(c.trusttunnel.material('stock-token', native_format='all'), 3)
+        assert result.entries[0].native_deeplink and result.entries[0].native_toml
+
+
+@pytest.mark.asyncio
+async def test_tt_reconcile_waits_for_reader_and_coalesces_duplicate(setup_tt):
+    import asyncio
+    from awg_controller.trusttunnel import TT_LOCK_ID
+
+    c, _, agent, p = setup_tt
+    await activate(c, p)
+    agent.offline = True
+    async with c.db.connect() as reader:
+        await reader.execute('SELECT pg_advisory_xact_lock_shared(%s)', (TT_LOCK_ID,))
+        task = asyncio.create_task(c.trusttunnel.reconcile_cached())
+        try:
+            async with asyncio.timeout(3):
+                while not await one(reader, """SELECT 1 FROM pg_locks WHERE locktype='advisory'
+                        AND objid=%s AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))""",
+                        (TT_LOCK_ID,)):
+                    assert not task.done(), 'subscription read caused reconcile to skip the update'
+                    await asyncio.sleep(0.01)
+            await asyncio.wait_for(c.trusttunnel.reconcile_cached(), 3)
+        finally:
+            await reader.rollback()
+            await asyncio.wait_for(task, 3)
+    assert not (await c.trusttunnel.material('stock-token')).entries
+
+
+@pytest.mark.asyncio
+async def test_tt_traffic_epochs_rotation_and_legacy_agent(setup_tt):
+    from awg_contracts import TrustTunnelTrafficSnapshot
+
+    c, upstream, agent, profile = setup_tt
+    await activate(c, profile)
+
+    async def peer():
+        return (await c.trusttunnel.peers(profile.profile_id))['items'][0]
+
+    initial = await peer()
+    assert initial['rx_total'] is initial['tx_total'] is initial['online'] is None
+    start = datetime.now(timezone.utc) - timedelta(seconds=30)
+    first, second = uuid4(), uuid4()
+
+    def sample(epoch, seconds, rx, tx, sessions=0, generation=1):
+        return TrustTunnelTrafficSnapshot(deployment_id=initial['deployment_id'], runtime_epoch=epoch,
+            observed_at=start + timedelta(seconds=seconds), peers=[dict(peer_id=initial['id'],
+                credential_generation=generation, sessions=sessions, rx_bytes=rx, tx_bytes=tx)])
+
+    current = sample(first, 0, 100, 50, 1)
+
+    async def poll(registration, deployment_id):
+        return current
+
+    agent.trusttunnel_traffic = poll
+    await c.reconcile()
+    active = await peer()
+    assert active['online'] is True and active['last_activity_at'] == start
+    for current in [sample(first, 0, 500, 300), sample(second, -1, 200, 200), sample(first, 1, 90, 50)]:
+        await c.reconcile()
+    idle = await peer()
+    assert idle['online'] is False and idle['last_activity_at'] == start
+    assert (idle['rx_total'], idle['tx_total']) == (100, 50)
+    current = sample(first, 2, 120, 55, 1)
+    await c.trusttunnel.rotate_credentials(initial['user_id'])
+    assert (await peer())['online'] is None
+    await c.reconcile()
+    rotated = await peer()
+    assert rotated['online'] is None and (rotated['rx_total'], rotated['tx_total']) == (120, 55)
+    for current in [sample(second, 3, 10, 4, generation=2), sample(first, 4, 500, 400, generation=2)]:
+        await c.reconcile()
+    restarted = await peer()
+    assert (restarted['rx_total'], restarted['tx_total']) == (130, 59)
+    assert restarted['last_activity_at'] == start + timedelta(seconds=3)
+    async with c.db.connect() as conn:
+        await conn.execute("UPDATE tt_peer_traffic SET observed_at=now()-interval '2 hours' WHERE peer_id=%s",
+                           (initial['id'],))
+    assert (await peer())['online'] is None
+
+    async def failed(*args):
+        raise AgentError()
+
+    agent.trusttunnel_traffic = failed
+    await c.reconcile()
+    assert (await c.trusttunnel.material('stock-token')).entries
+    from awg_contracts import UserState
+    upstream.current = upstream.current.model_copy(update={'status': UserState.DISABLED})
+    await c.reconcile()
+    assert not agent.desired[initial['deployment_id']].clients
+    upstream.current = upstream.current.model_copy(update={'status': UserState.ACTIVE})
+    await c.reconcile()
+    assert (await peer())['online'] is None
+    agent.trusttunnel_traffic = poll
+    current = sample(second, 5, 15, 5, 1, generation=2)
+    await c.reconcile()
+    assert (await peer())['online'] is True
+    current = sample(second, 6, 15, 5, generation=2).model_copy(update={'peers': []})
+    await c.reconcile()
+    assert (await peer())['online'] is None

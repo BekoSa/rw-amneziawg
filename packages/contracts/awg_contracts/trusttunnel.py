@@ -9,6 +9,7 @@ import hashlib
 import ipaddress
 import json
 import re
+from datetime import UTC
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -33,6 +34,7 @@ TRUSTTUNNEL_PROTOCOL_VERSION = '1.0'
 TTAPIVersion = Literal['trusttunnel.remnawave-extension.io/v1']
 Digest = Annotated[str, Field(strict=True, pattern=r'^[a-f0-9]{64}$')]
 Generation = Annotated[int, Field(strict=True, ge=1)]
+Counter = Annotated[int, Field(strict=True, ge=0, le=2**64 - 1)]
 CertificateState = Literal['ABSENT', 'ISSUING', 'VALID', 'RENEWING', 'ERROR', 'EXPIRED']
 CertificateEnvironment = Literal['production', 'staging']
 ExportFormat = Literal['deeplink', 'toml']
@@ -209,6 +211,33 @@ class TrustTunnelActual(TrustTunnelWireModel):
         return self
 
 
+class TrustTunnelPeerTraffic(TrustTunnelWireModel):
+    peer_id: UUID
+    credential_generation: Generation
+    sessions: Counter
+    rx_bytes: Counter
+    tx_bytes: Counter
+
+
+class TrustTunnelTrafficSnapshot(TrustTunnelWireModel):
+    deployment_id: UUID
+    runtime_epoch: UUID
+    observed_at: AwareDatetime
+    peers: list[TrustTunnelPeerTraffic]
+
+    @field_validator('observed_at')
+    @classmethod
+    def as_utc(cls, value):
+        return value.astimezone(UTC)
+
+    @field_validator('peers')
+    @classmethod
+    def unique_peers(cls, peers):
+        if len({peer.peer_id for peer in peers}) != len(peers):
+            raise ValueError('duplicate peer_id')
+        return peers
+
+
 class TrustTunnelSubscriptionEntry(TrustTunnelWireModel):
     profile_id: UUID
     node_id: UUID
@@ -282,7 +311,7 @@ def trusttunnel_digest(desired: TrustTunnelDesired) -> str:
 TRUSTTUNNEL_MODELS = [TrustTunnelTLS, TrustTunnelProfile, TrustTunnelCredential, TrustTunnelDesired,
                      TrustTunnelApplyRequest, TrustTunnelActual, TrustTunnelValidationResult,
                      TrustTunnelMaterial, TrustTunnelSubscriptionEntry, TrustTunnelExportRequest,
-                     TrustTunnelExportResponse]
+                     TrustTunnelExportResponse, TrustTunnelPeerTraffic, TrustTunnelTrafficSnapshot]
 
 __all__ = [model.__name__ for model in TRUSTTUNNEL_MODELS] + [
     'TrustTunnelEndpoint', 'TRUSTTUNNEL_API_VERSION', 'TRUSTTUNNEL_PROTOCOL_VERSION',

@@ -116,3 +116,81 @@ async def test_reenable_protocol_uses_authoritative_preview():
         protocols.deselect('trusttunnel')
         await pilot.pause()
         assert screen.query_one('#resource-apply',Button).disabled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('slow_step', ['mount', 'preview'])
+async def test_resource_screen_can_close_while_controller_is_slow(slow_step):
+    import asyncio
+    from awg_tui.api import ControllerAPI
+    from awg_tui.app import AWGApp
+    from awg_tui.resources import NodeResourcesScreen
+    from textual.widgets import Button, SelectionList
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def respond(request):
+        if slow_step == 'mount' or 'enabled_protocols' in request.url.params:
+            started.set()
+            await release.wait()
+        return httpx.Response(200, json={'managed': True, 'desired': PLAN, 'capabilities': {
+            'installed_protocols': [{'adapter_id': 'amneziawg', 'versions': ['3.1']}]}})
+
+    api = ControllerAPI('http://controller', 'admin', transport=httpx.MockTransport(respond))
+    app = AWGApp(api, refresh_seconds=3600)
+    app.load = lambda: None
+    async with app.run_test(size=(140, 50)):
+        screen = NodeResourcesScreen(api, NODE, 'de-1')
+        try:
+            async with asyncio.timeout(3):
+                await app.push_screen(screen)
+                if slow_step == 'preview':
+                    while screen.loading:
+                        await asyncio.sleep(0.01)
+                    screen.query_one(SelectionList).deselect('amneziawg')
+                await started.wait()
+                screen.query_one('#resource-close', Button).press()
+                while app.screen is screen:
+                    await asyncio.sleep(0.01)
+        finally:
+            release.set()
+
+
+@pytest.mark.asyncio
+async def test_repeated_resource_validation_runs_once_and_can_be_closed():
+    import asyncio
+    from awg_tui.api import ControllerAPI
+    from awg_tui.app import AWGApp
+    from awg_tui.resources import NodeResourcesScreen
+    from textual.widgets import Button
+
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def respond(request):
+        if request.url.path.endswith('/validate'):
+            calls.append(request.url.path)
+            started.set()
+            await release.wait()
+            return httpx.Response(200, json={'valid': True})
+        return httpx.Response(200, json={'managed': True, 'desired': PLAN})
+
+    api = ControllerAPI('http://controller', 'admin', transport=httpx.MockTransport(respond))
+    app = AWGApp(api, refresh_seconds=3600)
+    app.load = lambda: None
+    async with app.run_test(size=(140, 50)) as pilot:
+        screen = NodeResourcesScreen(api, NODE, 'de-1')
+        await app.push_screen(screen)
+        await pilot.pause()
+        validate = screen.query_one('#resource-validate', Button)
+        try:
+            async with asyncio.timeout(3):
+                validate.press()
+                validate.press()
+                await started.wait()
+                screen.query_one('#resource-close', Button).press()
+                while app.screen is screen:
+                    await asyncio.sleep(0.01)
+        finally:
+            release.set()
+        assert len(calls) == 1

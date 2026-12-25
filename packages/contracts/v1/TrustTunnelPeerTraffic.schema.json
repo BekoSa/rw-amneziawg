@@ -1,0 +1,43 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "peer_id": {
+      "format": "uuid",
+      "title": "Peer Id",
+      "type": "string"
+    },
+    "credential_generation": {
+      "minimum": 1,
+      "title": "Credential Generation",
+      "type": "integer"
+    },
+    "sessions": {
+      "maximum": 18446744073709551615,
+      "minimum": 0,
+      "title": "Sessions",
+      "type": "integer"
+    },
+    "rx_bytes": {
+      "maximum": 18446744073709551615,
+      "minimum": 0,
+      "title": "Rx Bytes",
+      "type": "integer"
+    },
+    "tx_bytes": {
+      "maximum": 18446744073709551615,
+      "minimum": 0,
+      "title": "Tx Bytes",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "peer_id",
+    "credential_generation",
+    "sessions",
+    "rx_bytes",
+    "tx_bytes"
+  ],
+  "title": "TrustTunnelPeerTraffic",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

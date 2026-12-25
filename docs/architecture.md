@@ -260,3 +260,21 @@ bindings, подтверждённые digest сохранённой applied res
 явную необходимость однократной миграции для управления ports/protocols из TUI.
 Development и managed network labs используют только bridge; production manifest
 на development-host не применяется. Firewall/DNS остаются внешними prerequisites.
+
+## Наблюдение за подключениями
+
+Agent читает локальный /clients TrustTunnel 1.3.1 на loopback контейнера.
+GET /v1/trusttunnel/deployments/{deployment_id}/traffic по mTLS возвращает
+TrustTunnelTrafficSnapshot с deployment_id, runtime_epoch (новый UUID при каждом
+запуске endpoint), observed_at (UTC) и peers. В каждом TrustTunnelPeerTraffic
+есть peer_id, credential_generation, sessions, rx_bytes (от пользователя) и
+tx_bytes (к пользователю). Адреса и имена из /clients остаются внутри Agent.
+Отсутствие этого метода у прежнего Agent не блокирует применение и отзыв доступа.
+
+В списках /api/v1/peers и /api/v1/trusttunnel/peers Controller возвращает
+online (bool или null при отсутствии свежего наблюдения), last_activity_at
+(UTC или null), rx_total и tx_total (накопленные байты, до первой
+выборки TrustTunnel возвращает null, а AWG начинает с нуля). Для AWG активность определяется последним handshake, онлайн
+оценивается по окну в 180 секунд при свежем опросе. Для TrustTunnel онлайн
+означает sessions > 0, время активности — последнее наблюдение сессии или
+прироста трафика. Это статистика по подключению, она не меняет квоты.

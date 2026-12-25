@@ -85,6 +85,8 @@ def action(path, body):
         return service.apply(TrustTunnelApplyRequest.model_validate(body)).model_dump(mode='json')
     if path == '/state':
         return service.state(UUID(body['id'])).model_dump(mode='json')
+    if path == '/traffic':
+        return service.traffic(UUID(body['id'])).model_dump(mode='json')
     if path == '/export':
         # Test-only: Pebble staging deliberately never passes production publication gate.
         desired = TrustTunnelDesired.model_validate(service._load(UUID(body['id']))['effective'])

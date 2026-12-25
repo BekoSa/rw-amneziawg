@@ -1,6 +1,7 @@
 """Textual terminal UI: nodes, profiles (Save → Validate → Apply), users/peers, errors."""
 from __future__ import annotations
 
+import asyncio
 import os
 import secrets
 from datetime import datetime
@@ -8,6 +9,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
+from rich.text import Text
 from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -16,9 +18,12 @@ from textual.screen import ModalScreen
 from textual.widgets import (Button, DataTable, Footer, Header, Input, Label, Select, SelectionList, Static,
                              TabbedContent, TabPane, TextArea)
 
-from awg_config import random_parameters
+from awg_config import VERSIONS, random_parameters
 
 from .api import APIError, ControllerAPI
+from .editor import ProfileEditor
+from .overview import Overview, online_state, peer_traffic
+from .rotation import RotationScreen
 from .pki import node_bundle
 from .resources import NodeResourcesScreen
 from .trusttunnel import TrustTunnelExportScreen, TrustTunnelProfileScreen
@@ -35,13 +40,17 @@ def peer_state(peer: dict) -> str:
     return STATES.get(peer.get('user_status'), 'нет доступа к профилю')
 
 
-def human_bytes(value) -> str:
-    size = float(value or 0)
-    for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB'):
-        if size < 1024 or unit == 'TiB':
-            return f'{size:.0f} {unit}' if unit == 'B' else f'{size:.1f} {unit}'
-        size /= 1024
-    return '0 B'
+def node_names(nodes):
+    return {n['registration']['node_id']: n['registration']['name'] for n in nodes}
+
+
+def selected_key(table: DataTable):
+    return table.coordinate_to_cell_key(table.cursor_coordinate).row_key if table.row_count else None
+
+
+def restore_selection(table: DataTable, key):
+    if key in table.rows:
+        table.move_cursor(row=table.get_row_index(key))
 
 
 def when(value) -> str:
@@ -98,7 +107,7 @@ def format_parameters(parameters: dict) -> str:
     return '\n'.join(f'{key} = {value}' for key, value in parameters.items())
 
 
-class ProfileScreen(ModalScreen[bool]):
+class ProfileScreen(ProfileEditor):
     """Draft editor. Any edit invalidates validation; Apply needs a fresh Save + Validate."""
 
     BINDINGS = [Binding('escape', 'dismiss(False)', 'Закрыть')]
@@ -113,17 +122,21 @@ class ProfileScreen(ModalScreen[bool]):
         only = self.nodes[0] if len(self.nodes) == 1 else None
         self.default_node = self.node_by_id((profile.get('node_ids') or [None])[0]) if profile else only
         self.profile_id = (profile or {}).get('profile_id') or str(uuid4())
-        self.saved = profile is not None
+        self.saved = profile is not None and self.default_node is not None
         self.digest = None
 
     def compose(self) -> ComposeResult:
         p = self.initial or {}
         net = p.get('network', {})
         proto = p.get('protocol', {'version': '3.1', 'parameters': random_parameters('3.1')})
+        version = proto.get('version', '3.1')
+        versions = [(f'AmneziaWG {v}', v) for v in reversed(VERSIONS)]
+        if version not in VERSIONS:
+            versions.append((f'{version} (не поддерживается)', version))
         chosen = set(p.get('access', {}).get('squad_ids', []))
         squads = [(f'{s["name"]}  ·  {s["members"]} польз.', s['uuid'], s['uuid'] in chosen) for s in self.squads]
         with Vertical(classes='dialog'):
-            yield Label('AWG-профиль · ' + (p['name'] if p else 'новый'), classes='title')
+            yield Label('AWG-профиль · ' + (p['name'] if p else 'новый'), classes='title', markup=False)
             with VerticalScroll(classes='form'):
                 yield field('Название в подписке (видят пользователи)',
                             Input(p.get('name', ''), placeholder='например: Germany · AWG', id='name'))
@@ -147,10 +160,9 @@ class ProfileScreen(ModalScreen[bool]):
                             SelectionList(*squads, id='squads') if squads else
                             Static('В Remnawave нет Internal Squads — создайте группу в панели.', classes='hint'))
                 with Horizontal(classes='version-row'):
-                    yield field('Версия протокола', Select([('AmneziaWG 3.1', '3.1'), ('AmneziaWG 2', '2')],
-                                                           value=proto.get('version', '3.1'), allow_blank=False, id='version'))
-                    yield Button('Сгенерировать параметры', id='generate')
-                    yield Button('Дополнить', id='complete')
+                    yield field('Версия протокола', Select(versions, value=version, allow_blank=False, id='version'))
+                    yield Button('Сгенерировать параметры', id='generate', disabled=version not in VERSIONS)
+                    yield Button('Дополнить', id='complete', disabled=version not in VERSIONS)
                 yield field('Параметры протокола (Параметр = значение)',
                             TextArea(format_parameters(proto.get('parameters', {})), id='parameters'))
             yield Static('Сохранение не меняет работающий туннель: Сохранить → Проверить → Применить.', id='status')
@@ -174,6 +186,8 @@ class ProfileScreen(ModalScreen[bool]):
             self.host_touched = True
 
     def draft(self) -> dict:
+        if not self.squads:
+            raise ValueError('создайте Internal Squad в Remnawave и заново откройте профиль')
         value = lambda widget_id: self.query_one(f'#{widget_id}', Input).value.strip()
         split = lambda text: [item.strip() for item in text.replace(';', ',').split(',') if item.strip()]
         node = self.query_one('#node', Select).value
@@ -191,6 +205,7 @@ class ProfileScreen(ModalScreen[bool]):
         self.query_one('#status', Static).update(text)
 
     def changed(self):
+        self.edit_revision += 1
         self.saved, self.digest = False, None
         self.query_one('#validate', Button).disabled = True
         self.query_one('#apply', Button).disabled = True
@@ -206,6 +221,9 @@ class ProfileScreen(ModalScreen[bool]):
     @on(Select.Changed, '#version')
     @on(Select.Changed, '#node')
     def select_changed(self, event: Select.Changed):
+        if event.select.id == 'version':
+            for button in self.query('#generate, #complete'):
+                button.disabled = event.value not in VERSIONS
         if event.select.id == 'node' and event.value is not Select.NULL:
             node = self.node_by_id(event.value)
             if not self.port_touched:
@@ -245,8 +263,9 @@ class ProfileScreen(ModalScreen[bool]):
     def close_screen(self):
         self.dismiss(False)
 
-    @on(Button.Pressed, '#save')
     async def save(self):
+        self.digest = None
+        revision = self.edit_revision
         try:
             draft = self.draft()
             if len(draft['node_ids']) != 1:
@@ -255,26 +274,28 @@ class ProfileScreen(ModalScreen[bool]):
         except (ValueError, APIError) as error:
             self.status(f'[red]Не сохранено:[/] {error}')
             return
+        if revision != self.edit_revision:
+            return
         self.saved = True
-        self.query_one('#validate', Button).disabled = False
         self.status('Черновик сохранён. Работающий туннель не изменён — выполните проверку.')
 
-    @on(Button.Pressed, '#validate')
     async def validate(self):
+        self.digest = None
+        revision = self.edit_revision
         try:
             result = await self.api.validate_profile(self.profile_id)
         except APIError as error:
             self.status(f'[red]Проверка не выполнена:[/] {error}')
             return
+        if revision != self.edit_revision:
+            return
         issues = [f'{i["code"]}: {i["message"]}' for r in result.get('results', []) for i in r.get('issues', [])]
-        if result.get('valid'):
+        if result.get('valid') and result.get('draft_digest'):
             self.digest = result['draft_digest']
-            self.query_one('#apply', Button).disabled = False
             self.status('[green]Проверка пройдена Agent.[/] Можно применять.')
         else:
             self.status('[red]Проверка не пройдена:[/] ' + ('; '.join(issues) or 'нода недоступна'))
 
-    @on(Button.Pressed, '#apply')
     async def apply(self):
         try:
             await self.api.apply_profile(self.profile_id, self.digest)
@@ -405,25 +426,35 @@ class AWGApp(App):
     #status { height: auto; min-height: 1; padding: 0 3; color: $text-muted; }
     .buttons { height: auto; align-horizontal: right; padding: 1 2; border-top: solid $primary 30%; }
     .buttons > Button { margin-left: 1; min-width: 14; height: 3; }
-    #summary { padding: 1 2; }
+    #connection { background: $boost; padding: 0 1; color: $success; }
+    #connection.stale { background: $warning 15%; color: $warning; }
+    .peer-detail { background: $boost; padding: 0 1; height: auto; max-height: 3; }
+    #peer-count, #tt-count { padding: 0 1; color: $text-muted; }
+    TabPane > DataTable { height: 1fr; }
+    TabPane > DataTable > .datatable--header { background: $primary-darken-2; text-style: bold; }
+
     .tab-hint { color: $text-muted; padding: 0 1 1 1; }
     """
     BINDINGS = [Binding('r', 'refresh', 'Обновить'), Binding('n', 'new', 'Создать'), Binding('e', 'edit', 'Изменить'),
                 Binding('k', 'rotate', 'Сменить ключ'), Binding('s', 'reconcile', 'Синхронизировать'),
                 Binding('x', 'export_trusttunnel', 'TT экспорт'),
-                Binding('q', 'quit', 'Выход')]
+                Binding('slash', 'search', 'Поиск', key_display='/'),
+                Binding('escape', 'leave_search', show=False), Binding('q', 'quit', 'Выход')]
 
     def __init__(self, api: ControllerAPI, refresh_seconds: float = 15):
         super().__init__()
         self.api, self.refresh_seconds = api, refresh_seconds
         self.data = {'nodes': [], 'profiles': [], 'peers': [], 'errors': []}
+        self.loaded = False
+        self.last_success = None
         self.trusttunnel_data = {'profiles': [], 'status': [], 'peers': []}
 
     def compose(self) -> ComposeResult:
         yield Header()
+        yield Static('Подключение к Controller…', id='connection', markup=False)
         with TabbedContent(id='tabs'):
             with TabPane('Обзор', id='overview'):
-                yield Static('Загрузка…', id='summary')
+                yield Overview()
             with TabPane('Ноды', id='nodes'):
                 yield Static('n — новая нода; e — управление протоколами, портами и состоянием выбранной ноды', classes='tab-hint')
                 yield DataTable(id='nodes-table', cursor_type='row')
@@ -431,10 +462,12 @@ class AWGApp(App):
                 yield Static('n — создать профиль, e — изменить выбранный', classes='tab-hint')
                 yield DataTable(id='profiles-table', cursor_type='row')
             with TabPane('Пользователи', id='peers'):
-                yield Static('Доступ выдаётся в Remnawave через Internal Squads. k — сменить ключ выбранного пользователя.',
+                yield Static('Онлайн ≈ рукопожатие за 180 с · k — сменить ключ · → ещё столбцы',
                              classes='tab-hint')
-                yield Input(placeholder='Фильтр: имя, IP, состояние', id='peer-filter')
-                yield DataTable(id='peers-table', cursor_type='row')
+                yield Input(placeholder='/  Имя, UUID, IP, нода или статус (онлайн, офлайн, нет данных)', id='peer-filter')
+                yield Static('', id='peer-count')
+                yield DataTable(id='peers-table', cursor_type='row', fixed_columns=1)
+                yield Static('', id='peer-detail', classes='peer-detail', markup=False)
             with TabPane('Ошибки', id='errors'):
                 yield DataTable(id='errors-table', cursor_type='row')
             with TabPane('TrustTunnel', id='trusttunnel'):
@@ -442,109 +475,173 @@ class AWGApp(App):
                 yield Static('Откройте раздел для загрузки данных Controller.', id='trusttunnel-status', markup=False)
                 yield DataTable(id='trusttunnel-table', cursor_type='row')
             with TabPane('TT пользователи', id='trusttunnel-peers'):
-                yield Static('k — сменить TT credentials, x — явный native export выбранного пользователя.', classes='tab-hint')
-                yield DataTable(id='trusttunnel-peers-table', cursor_type='row')
+                yield Static('Онлайн = открытая сессия · k — сменить ключ · x — экспорт · → ещё столбцы', classes='tab-hint')
+                yield Input(placeholder='/  Имя, профиль, нода, UUID или статус (онлайн, офлайн, нет данных)', id='tt-filter')
+                yield Static('', id='tt-count')
+                yield DataTable(id='trusttunnel-peers-table', cursor_type='row', fixed_columns=1)
+                yield Static('', id='tt-detail', classes='peer-detail', markup=False)
         yield Footer()
 
     def on_mount(self):
         self.query_one('#nodes-table', DataTable).add_columns('Нода', 'Agent', 'Состояние', 'Ревизия', 'Порт', 'Связь', 'Версия Agent / ядро AmneziaWG')
         self.query_one('#profiles-table', DataTable).add_columns('Профиль', 'AWG', 'Endpoint', 'Pool', 'Squads', 'Статус')
-        self.query_one('#peers-table', DataTable).add_columns('Пользователь', 'Состояние', 'IP', 'Handshake', '↑ upload', '↓ download')
+        for selector, activity, address in (
+            ('#peers-table', 'Рукопожатие', 'IP'),
+            ('#trusttunnel-peers-table', 'Активность', 'Профиль'),
+        ):
+            table = self.query_one(selector, DataTable)
+            table.add_column('Пользователь', width=14, key='user')
+            table.add_columns('Связь', activity, 'Всего', '↑ Отдано', '↓ Принято', 'Доступ')
+            table.add_column(address, key='address')
+            table.add_column('Нода', key='node')
+            table.add_column('UUID пользователя')
         self.query_one('#errors-table', DataTable).add_columns('Время', 'Код', 'Объект')
         self.query_one('#trusttunnel-table', DataTable).add_columns('Профиль', 'Endpoint', 'Нода / Agent', 'Capabilities',
             'Состояние / health', 'Desired / applied', 'Сертификат', 'Истекает', 'Повтор ACME', 'Ошибка')
-        self.query_one('#trusttunnel-peers-table', DataTable).add_columns('Пользователь UUID', 'Профиль', 'Нода', 'Состояние', 'Credential generation')
+        self.query_one('#trusttunnel-peers-table', DataTable).add_column('Версия ключа')
         self.load()
-        self.set_interval(self.refresh_seconds, self.load)
+        self.set_interval(self.refresh_seconds, self.poll)
+
+    def poll(self):
+        # A slow Controller must get a chance to finish before the next timer tick.
+        if not any(w.group in ('dashboard', 'trusttunnel') for w in self.workers):
+            self.load()
 
     async def on_unmount(self):
         await self.api.close()  # same event loop that used the client
 
-    @work(exclusive=True)
+    async def snapshot(self, names, prefix=''):
+        # Publish one complete set: actions look up IDs from the currently displayed rows.
+        results = await asyncio.gather(*(self.api.items(prefix + name) for name in names),
+                                       return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        return dict(zip(names, results, strict=True))
+
+    @work(exclusive=True, group='dashboard')
     async def load(self):
         try:
-            for name in self.data:
-                self.data[name] = await self.api.items(name)
+            data = await self.snapshot(self.data)
         except APIError as error:
-            self.notify(str(error), title='Нет данных', severity='error')
+            status = self.query_one('#connection', Static)
+            status.add_class('stale')
+            age = f'Данные на {self.last_success}' if self.last_success else 'Нет данных'
+            status.update(f'{age}  ·  {error}  ·  r — повторить')
+            if not self.loaded:
+                self.query_one('#summary', Static).update('Не удалось загрузить обзор AWG')
+            # Keep historical counts and identities, invalidate only live observations.
+            for dataset, render in ((self.data, self.render_peers), (self.trusttunnel_data, self.render_tt_peers)):
+                if any(p.get('online') is not None for p in dataset['peers']):
+                    dataset['peers'] = [dict(p, online=None) for p in dataset['peers']]
+                    render()
+            if self.loaded:
+                self.query_one(Overview).show_snapshot(self.data)
             return
-        self.render_all()
+        if not self.is_running:
+            return
+        previous, self.data = self.data, data
+        status = self.query_one('#connection', Static)
+        self.last_success = datetime.now().strftime('%d.%m %H:%M:%S')
+        status.remove_class('stale')
+        status.update(f'AWG  ·  Обновлено {self.last_success}  ·  Интервал {self.refresh_seconds:g} с')
+        if data != previous or not self.loaded:
+            self.render_all(refresh_peers=not self.loaded or data['peers'] != previous['peers']
+                            or node_names(data['nodes']) != node_names(previous['nodes']))
+            self.loaded = True
         if self.active_tab() in ('trusttunnel', 'trusttunnel-peers'):
             self.load_trusttunnel()
 
     @on(TabbedContent.TabActivated, '#tabs')
-    def trusttunnel_tab(self, event):
+    def switch_tab(self, event):
+        self.refresh_bindings()
         if event.pane.id in ('trusttunnel', 'trusttunnel-peers'):
             self.load_trusttunnel()
 
     @work(exclusive=True, group='trusttunnel')
     async def load_trusttunnel(self):
         try:
-            data = {name: await self.api.items('trusttunnel/' + name) for name in self.trusttunnel_data}
+            data = await self.snapshot(self.trusttunnel_data, 'trusttunnel/')
         except APIError as error:
             self.trusttunnel_data = {'profiles': [], 'status': [], 'peers': []}
             self.query_one('#trusttunnel-table', DataTable).clear()
             self.query_one('#trusttunnel-peers-table', DataTable).clear()
+            self.query_one('#tt-detail', Static).update('')
+            self.query_one('#tt-count', Static).update('TrustTunnel: ' + str(error))
             self.query_one('#trusttunnel-status', Static).update('TrustTunnel: ' + str(error))
             return
         self.trusttunnel_data = data
         self.query_one('#trusttunnel-status', Static).update('Save → Validate → Apply. READY требует healthy runtime и проверенный production сертификат.')
         nodes = {n['registration']['node_id']: n for n in self.data['nodes']}
         table = self.query_one('#trusttunnel-table', DataTable)
+        selected = selected_key(table)
         table.clear()
+        deployments = {(d['profile_id'], d['node_id']): d for d in data['status']}
         for item in data['profiles']:
             p = item['draft']
-            deployment = next((d for d in data['status'] if d['profile_id'] == item['id']), {})
+            node_id = next(iter(p.get('node_ids', [])), None)
+            deployment = deployments.get((item['id'], node_id), {})
             actual = deployment.get('actual') or {}
-            node_id = deployment.get('node_id') or next(iter(p.get('node_ids', [])), None)
             node = nodes.get(node_id, {})
             capabilities = (node.get('capabilities') or {}).get('protocols', [])
             capability = next((cap for cap in capabilities if cap['adapter_id'] == 'trusttunnel'), None)
             features = ('trusttunnel ' + ', '.join(capability.get('versions', [])) + ' · ' +
                         ', '.join(capability.get('features', []))) if capability else 'TT не заявлен'
             error = actual.get('certificate_error_code') or (actual.get('error') or {}).get('code') or '—'
-            table.add_row(p['name'], f'{p["endpoint"]["host"]}:{p["endpoint"]["port"]}',
-                (node.get('registration') or {}).get('name', str(node_id or '—')) + (' / online' if node.get('online') else ' / offline'),
+            table.add_row(Text(p['name']), f'{p["endpoint"]["host"]}:{p["endpoint"]["port"]}',
+                Text((node.get('registration') or {}).get('name', str(node_id or '—')) + (' / online' if node.get('online') else ' / offline')),
                 features,
                 actual.get('state', 'DRAFT') + (' / healthy' if actual.get('healthy') else ' / unhealthy'),
                 f'{actual.get("desired_revision") or "—"} / {actual.get("applied_revision") or "—"}',
                 actual.get('certificate_state', 'ABSENT'), when(actual.get('not_after')), when(actual.get('next_attempt_at')),
                 error, key=item['id'])
+        restore_selection(table, selected)
+        self.render_tt_peers()
+
+    @on(Input.Changed, '#tt-filter')
+    def render_tt_peers(self):
+        data = self.trusttunnel_data
+        profiles = {item['id']: item['draft']['name'] for item in data['profiles']}
+        nodes = node_names(self.data['nodes'])
+        needle = self.query_one('#tt-filter', Input).value.strip().casefold()
         table = self.query_one('#trusttunnel-peers-table', DataTable)
+        selected = selected_key(table)
         table.clear()
         for peer in data['peers']:
-            table.add_row(peer['user_id'], peer['profile_id'], peer['node_id'], peer_state(peer),
-                          str(peer['credential_generation']), key=peer['id'])
+            user = peer.get('username') or peer['user_id']
+            profile = profiles.get(peer['profile_id'], peer['profile_id'])
+            node = nodes.get(peer['node_id'], peer['node_id'])
+            self.add_peer(table, needle, peer, user, profile, node, tt=True)
+        restore_selection(table, selected)
+        self.show_peer_detail(table)
+        self.show_count('#tt-count', table.row_count, len(data['peers']), needle)
 
-    def render_all(self):
-        nodes, profiles, peers = self.data['nodes'], self.data['profiles'], self.data['peers']
-        ready = sum(1 for n in nodes if n['online'] and n['deployments'] and all(d['state'] == 'READY' for d in n['deployments']))
-        active = sum(1 for p in peers if p['present'])
-        traffic = sum(int(p['rx_total']) + int(p['tx_total']) for p in peers)
-        self.query_one('#summary', Static).update(
-            f'[b]Ноды READY:[/] {ready} / {len(nodes)}     [b]Профили:[/] {len(profiles)}     '
-            f'[b]Активные пользователи AWG:[/] {active}     [b]Трафик AWG:[/] {human_bytes(traffic)}     '
-            f'[b]Ошибки:[/] {len(self.data["errors"])}\n\n'
-            'Доступ выдаётся в Remnawave: добавьте пользователя в Internal Squad, выбранный в профиле.\n'
-            'Клавиши: r — обновить, n — создать, e — изменить, k — сменить ключ пользователя, s — синхронизировать.')
+    def render_all(self, *, refresh_peers=True):
+        nodes, profiles = self.data['nodes'], self.data['profiles']
+        self.query_one(Overview).show_snapshot(self.data)
         table = self.query_one('#nodes-table', DataTable)
+        selected = selected_key(table)
         table.clear()
         for node in nodes:
             deployments = node['deployments'] or [{}]
             for d in deployments:
-                table.add_row(node['registration']['name'], 'online' if node['online'] else 'offline', d.get('state', '—'),
+                table.add_row(Text(node['registration']['name']), 'online' if node['online'] else 'offline', d.get('state', '—'),
                               f'{d.get("applied_revision") or "—"} / {d.get("desired_revision") or "—"}',
                               str(d.get('listen_port') or '—'), when(node.get('last_seen_at')),
                               (node.get('capabilities') or {}).get('agent_version', '—'),
                               key=f'{node["registration"]["node_id"]}:{d.get("deployment_id", "")}')
+        restore_selection(table, selected)
         table = self.query_one('#profiles-table', DataTable)
+        selected = selected_key(table)
         table.clear()
         for item in profiles:
             p = item['draft']
             status = 'применён' if item.get('active') == item['draft'] else ('проверен' if item.get('validated_digest') else 'черновик')
-            table.add_row(p['name'], p['protocol']['version'], f'{p["endpoint"]["host"]}:{p["endpoint"]["port"]}',
+            table.add_row(Text(p['name']), p['protocol']['version'], f'{p["endpoint"]["host"]}:{p["endpoint"]["port"]}',
                           p['network']['ipv4_pool'], str(len(p['access']['squad_ids'])), status, key=item['id'])
-        self.render_peers()
+        restore_selection(table, selected)
+        if refresh_peers:
+            self.render_peers()
         table = self.query_one('#errors-table', DataTable)
         table.clear()
         for error in self.data['errors']:
@@ -552,23 +649,88 @@ class AWGApp(App):
 
     @on(Input.Changed, '#peer-filter')
     def render_peers(self, _event=None):
-        needle = self.query_one('#peer-filter', Input).value.lower()
+        needle = self.query_one('#peer-filter', Input).value.strip().casefold()
         table = self.query_one('#peers-table', DataTable)
+        selected = selected_key(table)
         table.clear()
+        nodes = node_names(self.data['nodes'])
         for peer in self.data['peers']:
-            row = (peer.get('username') or peer['user_id'], peer_state(peer), peer['ipv4'], when(peer.get('latest_handshake')),
-                   human_bytes(peer['rx_total']), human_bytes(peer['tx_total']))
-            if needle in ' '.join(row).lower():
-                table.add_row(*row, key=peer['id'])
+            node = nodes.get(peer.get('node_id'), peer.get('node_id') or '—')
+            self.add_peer(table, needle, peer, peer.get('username') or peer['user_id'], peer['ipv4'], node)
+        restore_selection(table, selected)
+        self.show_peer_detail(table)
+        self.show_count('#peer-count', table.row_count, len(self.data['peers']), needle)
+
+    @staticmethod
+    def add_peer(table, needle, peer, user, address, node, *, tt=False):
+        status = online_state(peer)
+        activity = when(peer.get('last_activity_at', peer.get('latest_handshake')))
+        metrics = (status, activity, *peer_traffic(peer), peer_state(peer))
+        # Search only display fields and stable IDs, never protocol credentials.
+        fields = (user, *metrics, address, node, peer['user_id'], peer.get('node_id') or '', peer.get('profile_id') or '')
+        if needle in ('онлайн', 'офлайн', 'нет данных'):
+            if needle != status:
+                return
+        elif needle not in ' '.join(fields).casefold():
+            return
+        extra = (str(peer['credential_generation']),) if tt else ()
+        table.add_row(Text(user), *metrics, Text(address), Text(node), peer['user_id'], *extra, key=peer['id'])
+
+    @on(DataTable.RowHighlighted, '#peers-table')
+    @on(DataTable.RowHighlighted, '#trusttunnel-peers-table')
+    def highlight_peer(self, event):
+        self.show_peer_detail(event.data_table)
+
+    def show_peer_detail(self, table):
+        target = '#tt-detail' if table.id == 'trusttunnel-peers-table' else '#peer-detail'
+        key = selected_key(table)
+        label = ' · '.join(str(table.get_cell(key, column)) for column in ('user', 'address', 'node')) if key else ''
+        self.query_one(target, Static).update(label)
+
+    def show_count(self, target, visible, total, needle):
+        count = f'Показано {visible} из {total}' if visible else (
+            'Нет совпадений' if needle else 'Подключений пока нет')
+        self.query_one(target, Static).update(count + ('  ·  Esc — сбросить' if needle else ''))
+
+    def check_action(self, action, parameters):
+        tabs = {
+            'rotate': ('peers', 'trusttunnel-peers'), 'export_trusttunnel': ('trusttunnel-peers',),
+            'edit': ('nodes', 'profiles', 'trusttunnel'), 'search': ('peers', 'trusttunnel-peers'),
+            'leave_search': ('peers', 'trusttunnel-peers'), 'new': ('overview', 'nodes', 'profiles', 'trusttunnel', 'trusttunnel-peers'),
+        }
+        if action in tabs:
+            return self.is_mounted and self.active_tab() in tabs[action]
+        return super().check_action(action, parameters)
+
+    def active_filter(self):
+        return self.query_one('#tt-filter' if self.active_tab() == 'trusttunnel-peers' else '#peer-filter', Input)
+
+    def action_search(self):
+        self.active_filter().focus()
+
+    def action_leave_search(self):
+        self.active_filter().value = ''
+        self.focus_results()
+
+    @on(Input.Submitted, '#peer-filter')
+    @on(Input.Submitted, '#tt-filter')
+    def focus_results(self):
+        self.query_one(f'#{self.active_tab()}-table', DataTable).focus()
 
     def active_tab(self) -> str:
         return self.query_one('#tabs', TabbedContent).active
 
-    async def open_profile(self, profile: dict | None):
+    @work(exclusive=True, group='editor')
+    async def open_profile(self, profile: dict | None, tab: str):
         try:
             squads = await self.api.squads()
         except APIError as error:
             self.notify(f'Squads Remnawave недоступны: {error}', severity='error')
+            return
+        if self.screen is not self.default_screen or self.active_tab() != tab:
+            return
+        if tab == 'trusttunnel':
+            await self.open_trusttunnel_profile(profile, squads)
             return
         def done(applied):
             if applied:
@@ -581,10 +743,10 @@ class AWGApp(App):
             await self.push_screen(NodeKeyScreen(self.api), lambda _: self.load())
         elif self.active_tab() in ('trusttunnel', 'trusttunnel-peers'):
             self.query_one('#tabs', TabbedContent).active = 'trusttunnel'
-            await self.open_trusttunnel_profile(None)
+            self.open_profile(None, 'trusttunnel')
         else:
             self.query_one('#tabs', TabbedContent).active = 'profiles'
-            await self.open_profile(None)
+            self.open_profile(None, 'profiles')
 
     async def action_edit(self):
         if self.active_tab() == 'nodes':
@@ -601,42 +763,35 @@ class AWGApp(App):
             if table.row_count:
                 key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
                 item = next(i for i in self.trusttunnel_data['profiles'] if i['id'] == key)
-                await self.open_trusttunnel_profile(item['draft'])
+                self.open_profile(item['draft'], 'trusttunnel')
             return
         table = self.query_one('#profiles-table', DataTable)
         if self.active_tab() != 'profiles' or not table.row_count:
             return
         key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
         item = next(i for i in self.data['profiles'] if i['id'] == key)
-        await self.open_profile(item['draft'])
+        self.open_profile(item['draft'], 'profiles')
 
     async def action_rotate(self):
-        if self.active_tab() == 'trusttunnel-peers':
-            table = self.query_one('#trusttunnel-peers-table', DataTable)
-            if not table.row_count:
-                return
-            key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
-            peer = next(p for p in self.trusttunnel_data['peers'] if p['id'] == key)
-            try:
-                await self.api.rotate_trusttunnel_credentials(peer['user_id'])
-            except APIError as error:
-                self.notify(str(error), severity='error')
-                return
-            self.notify('TT credentials заменены: пользователь должен обновить подписку.', title='TrustTunnel')
-            self.load_trusttunnel()
+        tab = self.active_tab()
+        if tab not in ('peers', 'trusttunnel-peers'):
             return
-        table = self.query_one('#peers-table', DataTable)
-        if self.active_tab() != 'peers' or not table.row_count:
+        tt = tab == 'trusttunnel-peers'
+        key = selected_key(self.query_one(f'#{tab}-table', DataTable))
+        if key is None:
             return
-        key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
-        peer = next(p for p in self.data['peers'] if p['id'] == key)
-        try:
-            await self.api.rotate_key(peer['user_id'])
-        except APIError as error:
-            self.notify(str(error), severity='error')
-            return
-        self.notify(f'Новый ключ для {peer.get("username")}: пользователю нужно обновить подписку.', title='Ключ')
-        self.load()
+        data = self.trusttunnel_data if tt else self.data
+        peer = next(p for p in data['peers'] if p['id'] == key.value)
+
+        def done(changed):
+            if changed:
+                self.notify('Данные доступа изменены. Пользователю нужно обновить подписку.')
+                if tt:
+                    self.load_trusttunnel()
+                else:
+                    self.load()
+
+        await self.push_screen(RotationScreen(self.api, peer, tt), done)
 
     async def action_reconcile(self):
         try:
@@ -649,12 +804,7 @@ class AWGApp(App):
     def action_refresh(self):
         self.load()
 
-    async def open_trusttunnel_profile(self, profile):
-        try:
-            squads = await self.api.squads()
-        except APIError as error:
-            self.notify('Squads Remnawave недоступны: ' + str(error), severity='error')
-            return
+    async def open_trusttunnel_profile(self, profile, squads):
         def done(applied):
             if applied:
                 self.notify('Apply принят. Выдача сертификата может продолжаться; проверьте состояние TrustTunnel.')
@@ -668,4 +818,8 @@ class AWGApp(App):
         if not table.row_count:
             return
         peer_id = table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
-        await self.push_screen(TrustTunnelExportScreen(self.api, peer_id))
+        peer = next(p for p in self.trusttunnel_data['peers'] if p['id'] == peer_id)
+        label = ' · '.join(str(table.get_cell(peer_id, key)) for key in ('user', 'address', 'node'))
+        if peer.get('username'):
+            label += f"\n{peer['user_id']}"
+        await self.push_screen(TrustTunnelExportScreen(self.api, peer_id, label))

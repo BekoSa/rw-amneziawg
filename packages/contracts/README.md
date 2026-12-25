@@ -71,6 +71,7 @@ TrustTunnel не имеет WireGuard keys, addresses, IPAM или protocol para
 | POST | `/v1/trusttunnel/deployments/{deployment_id}/validate` | TrustTunnelDesired | TrustTunnelValidationResult |
 | PUT | `/v1/trusttunnel/deployments/{deployment_id}/apply` | TrustTunnelApplyRequest | TrustTunnelActual |
 | GET | `/v1/trusttunnel/deployments/{deployment_id}/state` | — | TrustTunnelActual |
+| GET | `/v1/trusttunnel/deployments/{deployment_id}/traffic` | — | TrustTunnelTrafficSnapshot |
 | POST | `/v1/trusttunnel/deployments/{deployment_id}/export` | TrustTunnelExportRequest | TrustTunnelExportResponse |
 | POST | `/v1/internal/subscriptions/trusttunnel/material` | SubscriptionRequest | TrustTunnelMaterial |
 
@@ -122,6 +123,18 @@ fingerprints. VALID/RENEWING/ERROR допускаются с valid served cert: 
 node enabled и runtime health. Staging никогда не production READY. Filtered
 rollback — DEGRADED/applied_revision=None и material не публикуется. Renewal меняет
 certificate_generation, а не desired revision.
+
+`TrustTunnelTrafficSnapshot(deployment_id,runtime_epoch,observed_at,peers)` доступен
+Controller по mTLS. При каждом запуске процесса endpoint Agent выбирает новый UUID
+`runtime_epoch`. Время наблюдения `observed_at` передаётся в UTC. В снимке допускается
+одна запись `TrustTunnelPeerTraffic` на `peer_id`. Поле `credential_generation`
+указывает поколение учётных данных. Поле `sessions` показывает число открытых
+сессий в момент опроса. Счётчик `rx_bytes` учитывает байты от пользователя,
+`tx_bytes` — байты к пользователю с начала работы процесса. Все три значения
+принимают целые числа от 0 до 2⁶⁴ − 1. В снимке отсутствуют IP, логины и пароли.
+Controller учитывает приращения счётчиков, исключая повторное начисление при
+повторной доставке снимка. Недоступность статистики, включая 404 от старого
+Agent, означает отсутствие свежих данных и не отменяет доступ к подписке.
 
 `TrustTunnelMaterial(user_uuid,entries=[],generated_at)` выдаёт только authorized
 entries. `TrustTunnelSubscriptionEntry` содержит profile_id/node_id/peer_id/name,

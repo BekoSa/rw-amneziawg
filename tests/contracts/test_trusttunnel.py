@@ -155,6 +155,28 @@ def test_material_export_is_explicit_and_secret_redacted():
     assert c.wire_payload(response)['content'] == 'tt://?private'
 
 
+def test_traffic_snapshot_preserves_uint64_and_requires_unique_peers_and_aware_time():
+    c = contract()
+    peer = dict(peer_id=UUID(int=3), credential_generation=1, sessions=0, rx_bytes=2**64 - 1, tx_bytes=13)
+    data = dict(deployment_id=UUID(int=5), runtime_epoch=UUID(int=6),
+                observed_at='2026-01-01T04:00:00+04:00', peers=[peer])
+    snapshot = c.TrustTunnelTrafficSnapshot.model_validate(data)
+    assert snapshot.observed_at.isoformat() == '2026-01-01T00:00:00+00:00'
+    assert c.TrustTunnelTrafficSnapshot.model_validate_json(snapshot.model_dump_json()) == snapshot
+    for update in (dict(peers=[peer, dict(peer, credential_generation=2)]),
+                   dict(observed_at='2026-01-01T00:00:00'), dict(peers=[dict(peer, ip='127.0.0.1')])):
+        with pytest.raises(ValidationError):
+            c.TrustTunnelTrafficSnapshot.model_validate(data | update)
+
+
+@pytest.mark.parametrize('field', ['rx_bytes', 'tx_bytes', 'sessions'])
+@pytest.mark.parametrize('invalid', [True, -1, 2**64, '1', 1.0])
+def test_traffic_rejects_invalid_counters(field, invalid):
+    peer = dict(peer_id=UUID(int=3), credential_generation=1, sessions=0, rx_bytes=0, tx_bytes=0)
+    with pytest.raises(ValidationError):
+        contract().TrustTunnelPeerTraffic.model_validate(peer | {field: invalid})
+
+
 def test_published_tt_schemas_are_complete_and_match_export(tmp_path):
     contract()
     from awg_contracts.export import export
@@ -163,11 +185,15 @@ def test_published_tt_schemas_are_complete_and_match_export(tmp_path):
     for name in ('TrustTunnelTLS', 'TrustTunnelProfile', 'TrustTunnelCredential', 'TrustTunnelDesired',
                  'TrustTunnelApplyRequest', 'TrustTunnelActual', 'TrustTunnelValidationResult',
                  'TrustTunnelMaterial', 'TrustTunnelSubscriptionEntry', 'TrustTunnelExportRequest',
-                 'TrustTunnelExportResponse'):
+                 'TrustTunnelExportResponse', 'TrustTunnelTrafficSnapshot', 'TrustTunnelPeerTraffic'):
         schema = json.loads((tmp_path / f'{name}.schema.json').read_text())
         assert schema['additionalProperties'] is False
         assert schema['properties']
         assert (tmp_path / f'{name}.schema.json').read_text() == (published / f'{name}.schema.json').read_text()
     document = json.loads((tmp_path / 'openapi.json').read_text())
+    traffic = document['paths']['/v1/trusttunnel/deployments/{deployment_id}/traffic']['get']
+    assert traffic['security'] == [{'mutualTLS': []}]
+    assert traffic['responses']['200']['content']['application/json']['schema'] == {
+        '$ref': '#/components/schemas/TrustTunnelTrafficSnapshot'}
     assert document['paths']['/v1/trusttunnel/deployments/{deployment_id}/apply']['put']['requestBody']
     assert document['paths']['/v1/internal/subscriptions/trusttunnel/material']['post']['security'] == [{'serviceToken': []}]

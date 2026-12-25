@@ -14,10 +14,11 @@ import time
 import tomllib
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from http.client import HTTPConnection
 from pathlib import Path
 from uuid import uuid4
 
-from awg_contracts import trusttunnel_digest
+from awg_contracts import TrustTunnelPeerTraffic, TrustTunnelTrafficSnapshot, trusttunnel_digest
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
@@ -78,7 +79,9 @@ def ingress_config(data, http, alpn, *, managed=False):
               '  timeout server 1h', 'frontend transport']
     config += [f'  bind 0.0.0.0:{port}' for port in binds]
     config += ['  tcp-request inspect-delay 5s',
-               '  tcp-request content accept if { req.ssl_hello_type 1 }',
+               # Keep HTTP/1.1 local to the metrics listener. Only TLS h2 and ACME reach TCP backends.
+               '  tcp-request content accept if { req.ssl_hello_type 1 } { req.ssl_alpn -m reg (^|,)h2(,|$) }',
+               '  tcp-request content accept if { req.ssl_hello_type 1 } { req.ssl_alpn acme-tls/1 }',
                '  tcp-request content reject if WAIT_END',
                '  use_backend acme_tls if { req.ssl_alpn acme-tls/1 }',
                '  default_backend trusttunnel', 'backend acme_tls',
@@ -93,7 +96,31 @@ def ingress_config(data, http, alpn, *, managed=False):
     return '\n'.join(config) + '\n'
 
 
-def write_configuration(directory, desired, bundle, *, allow_private=False):
+def _available_metrics_port():
+    # Pick a free loopback port after ingress has bound the public transport.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(('127.0.0.1', 0))
+        return listener.getsockname()[1]
+
+
+def read_clients(port):
+    # Direct connection, without proxy settings or redirect handling. Never log the body.
+    connection = HTTPConnection('127.0.0.1', port, timeout=1)
+    try:
+        connection.request('GET', '/clients')
+        response = connection.getresponse()
+        limit = 16 * 1024 * 1024
+        if response.status != 200 or response.getheader('Content-Type') != 'application/json':
+            raise RuntimeError('TrustTunnel metrics unavailable')
+        body = response.read(limit + 1)
+        if len(body) > limit:
+            raise RuntimeError('TrustTunnel metrics too large')
+        return json.loads(body)
+    finally:
+        connection.close()
+
+
+def write_configuration(directory, desired, bundle, *, allow_private=False, metrics_port=None):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     directory.chmod(0o700)
@@ -105,8 +132,11 @@ def write_configuration(directory, desired, bundle, *, allow_private=False):
     vpn = '\n'.join(['listen_address = "0.0.0.0:9443"', 'ipv6_available = true',
         'allow_private_network_connections = ' + str(allow_private).lower(),
         'credentials_file = ' + quote(files['credentials']), 'tls_handshake_timeout_secs = 10',
-        'connection_establishment_timeout_secs = 15', '[listen_protocols.http2]',
-        '[listen_protocols.quic]', '[forward_protocol]', 'direct = {}', ''])
+        # 1.3.1 uses Http1Codec for /clients and requires its settings even on loopback.
+        'connection_establishment_timeout_secs = 15', '[listen_protocols.http1]', '[listen_protocols.http2]',
+        '[listen_protocols.quic]', '[forward_protocol]', 'direct = {}',
+        '[metrics]', f'address = "127.0.0.1:{metrics_port or _available_metrics_port()}"',
+        'request_timeout_secs = 1', 'per_client_metrics = true', ''])
     hosts = '\n'.join(['[[main_hosts]]', 'hostname = ' + quote(desired.profile.tls.domain),
         'cert_chain_path = ' + quote(bundle['certificate_path']), 'private_key_path = ' + quote(bundle['key_path']), ''])
     atomic_write(files['credentials'], credentials)
@@ -135,6 +165,7 @@ class TrustTunnelRuntime:
         self.lock = threading.RLock()
         self.endpoint = self.ingress = None
         self.config = None
+        self.metrics_port = None
         self.desired_digest = self.fingerprint = None
         self.epoch = uuid4()
         # Capabilities must correspond to pinned installed binaries.
@@ -225,7 +256,8 @@ class TrustTunnelRuntime:
                     return
             # New immutable config generation, with private secrets committed before process switch.
             directory = self.directory / 'configs' / uuid4().hex
-            files = write_configuration(directory, desired, bundle, allow_private=self.allow_private)
+            port = _available_metrics_port()
+            files = write_configuration(directory, desired, bundle, allow_private=self.allow_private, metrics_port=port)
             if running and digest == self.desired_digest:
                 # Pinned SIGHUP reloads only hosts; credentials changes always terminate sessions.
                 atomic_write(self.config['hosts'], files['hosts'].read_bytes())
@@ -234,12 +266,46 @@ class TrustTunnelRuntime:
                     self.fingerprint = bundle['fingerprint']
                     return
             self.config = files
+            self.metrics_port = port
             self._start_endpoint()
             if not self._probe(desired, bundle):
                 self._terminate(self.endpoint)
                 self.endpoint = None
                 raise RuntimeError('TrustTunnel served certificate verification failed')
             self.desired_digest, self.fingerprint = digest, bundle['fingerprint']
+
+    def traffic(self, desired):
+        digest = trusttunnel_digest(desired)
+        with self.lock:
+            if not self.endpoint or self.endpoint.poll() is not None or digest != self.desired_digest:
+                raise RuntimeError('TrustTunnel runtime unavailable')
+            epoch, port = self.epoch, self.metrics_port
+
+        # Do not delay a revoke while waiting for the local HTTP response.
+        clients = {client.username: client for client in desired.clients}
+        peers = []
+        try:
+            rows = read_clients(port)
+            if not isinstance(rows, list):
+                raise ValueError
+            for row in rows:
+                if row['username'] == '':
+                    continue  # unauthenticated transport
+                client = clients.pop(row['username'])
+                peers.append(TrustTunnelPeerTraffic(peer_id=client.peer_id,
+                    credential_generation=client.credential_generation, sessions=row['sessions'],
+                    # Endpoint 1.3.1 counts outbound towards the destination (client upload).
+                    rx_bytes=row['outbound'], tx_bytes=row['inbound']))
+            if clients:
+                raise ValueError  # incomplete sample
+        except Exception:
+            raise RuntimeError('TrustTunnel metrics unavailable') from None
+        with self.lock:
+            if (epoch != self.epoch or digest != self.desired_digest
+                    or not self.endpoint or self.endpoint.poll() is not None):
+                raise RuntimeError('TrustTunnel runtime changed')
+            return TrustTunnelTrafficSnapshot(deployment_id=desired.deployment_id, runtime_epoch=epoch,
+                observed_at=datetime.now(timezone.utc), peers=peers)
 
     def healthy(self, desired, bundle):
         with self.lock:

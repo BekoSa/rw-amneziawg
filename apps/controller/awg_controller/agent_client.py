@@ -3,7 +3,7 @@ from urllib.parse import urlsplit
 import httpx
 from awg_contracts import AgentCapabilities, ActualDeployment, ApplyRequest, TrafficSnapshot, ValidationResult
 from awg_contracts import (TrustTunnelActual, TrustTunnelApplyRequest, TrustTunnelValidationResult,
-    TrustTunnelExportRequest, TrustTunnelExportResponse, wire_payload)
+    TrustTunnelExportRequest, TrustTunnelExportResponse, TrustTunnelTrafficSnapshot, wire_payload)
 from awg_contracts.managed_node import (NodeCapabilities, NodeActualState, NodeApplyRequest,
     NodeValidationResult, NODE_API_VERSION)
 
@@ -151,4 +151,11 @@ class AgentClient:
             TrustTunnelExportRequest(peer_id=peer_id, format=format), trusttunnel=True)
         if value.peer_id != peer_id or value.format != format:
             raise AgentError('export identity mismatch')
+        return value
+
+    async def trusttunnel_traffic(self, registration, deployment_id):
+        value = await self.request(registration, 'GET',
+            f'/v1/trusttunnel/deployments/{deployment_id}/traffic', TrustTunnelTrafficSnapshot, legacy404=True)
+        if value is not None and value.deployment_id != deployment_id:
+            raise AgentError('deployment identity mismatch')
         return value

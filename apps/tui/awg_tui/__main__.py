@@ -1,10 +1,11 @@
-"""`python -m awg_tui` — terminal UI; `status`, `peers`, `reconcile` — one-shot commands for scripts."""
+"""`python -m awg_tui` — terminal UI; `status`, `peers`, `tt-peers`, `reconcile` — one-shot commands for scripts."""
 import asyncio
 import os
 import sys
 
 from .api import APIError, ControllerAPI
-from .app import AWGApp, human_bytes, peer_state
+from .app import AWGApp, peer_state, when
+from .overview import online_state, peer_traffic
 
 
 def client() -> ControllerAPI:
@@ -23,10 +24,19 @@ async def one_shot(command: str) -> int:
                                    for d in node['deployments']) or 'нет профиля'
                 version = (node.get('capabilities') or {}).get('agent_version', 'unknown')
                 print(f'{node["registration"]["name"]}: {"online" if node["online"] else "offline"} · {states} · {version}')
-        elif command == 'peers':
-            for peer in await api.items('peers'):
-                print(f'{peer.get("username") or peer["user_id"]:24} {peer_state(peer):22} {peer["ipv4"]:15} '
-                      f'↑{human_bytes(peer["rx_total"]):>10} ↓{human_bytes(peer["tx_total"]):>10}')
+        elif command in ('peers', 'tt-peers'):
+            tt = command == 'tt-peers'
+            if tt:
+                profiles = {p['id']: p['draft']['name'] for p in await api.items('trusttunnel/profiles')}
+                nodes = {n['registration']['node_id']: n['registration']['name'] for n in await api.items('nodes')}
+            for peer in await api.items('trusttunnel/peers' if tt else 'peers'):
+                target = (f"{profiles.get(peer['profile_id'], peer['profile_id'])} / "
+                          f"{nodes.get(peer['node_id'], peer['node_id'])}" if tt else peer['ipv4'])
+                total, upload, download = peer_traffic(peer)
+                activity = when(peer.get('last_activity_at') or peer.get('latest_handshake'))
+                label = 'активность' if tt else 'handshake'
+                print(f'{peer.get("username") or peer["user_id"]:24} {online_state(peer):10} '
+                      f'{label} {activity} · всего {total} ↑{upload} ↓{download} · {target} · {peer_state(peer)}')
         elif command == 'reconcile':
             await api.reconcile()
             print('reconcile requested')

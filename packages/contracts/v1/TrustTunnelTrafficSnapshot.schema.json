@@ -1,0 +1,80 @@
+{
+  "$defs": {
+    "TrustTunnelPeerTraffic": {
+      "additionalProperties": false,
+      "properties": {
+        "peer_id": {
+          "format": "uuid",
+          "title": "Peer Id",
+          "type": "string"
+        },
+        "credential_generation": {
+          "minimum": 1,
+          "title": "Credential Generation",
+          "type": "integer"
+        },
+        "sessions": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "title": "Sessions",
+          "type": "integer"
+        },
+        "rx_bytes": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "title": "Rx Bytes",
+          "type": "integer"
+        },
+        "tx_bytes": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "title": "Tx Bytes",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "peer_id",
+        "credential_generation",
+        "sessions",
+        "rx_bytes",
+        "tx_bytes"
+      ],
+      "title": "TrustTunnelPeerTraffic",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "deployment_id": {
+      "format": "uuid",
+      "title": "Deployment Id",
+      "type": "string"
+    },
+    "runtime_epoch": {
+      "format": "uuid",
+      "title": "Runtime Epoch",
+      "type": "string"
+    },
+    "observed_at": {
+      "format": "date-time",
+      "title": "Observed At",
+      "type": "string"
+    },
+    "peers": {
+      "items": {
+        "$ref": "#/$defs/TrustTunnelPeerTraffic"
+      },
+      "title": "Peers",
+      "type": "array"
+    }
+  },
+  "required": [
+    "deployment_id",
+    "runtime_epoch",
+    "observed_at",
+    "peers"
+  ],
+  "title": "TrustTunnelTrafficSnapshot",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

@@ -1,4 +1,5 @@
 """Node resource controls; profile endpoints remain the source of listener allocations."""
+import asyncio
 from copy import deepcopy
 
 from textual import on, work
@@ -12,11 +13,12 @@ from .api import APIError, ControllerAPI
 
 MIGRATION = ('Требуется одноразовая миграция ноды обновлённым install-node.sh --managed. '
              'Обычный pull образа не добавляет ingress. Существующие AWG/TT профили сохраняются.')
+READ_TIMEOUT_SECONDS = 8
 NAMES = {'amneziawg': 'AmneziaWG', 'trusttunnel': 'TrustTunnel'}
 
 
 class NodeResourcesScreen(ModalScreen[bool]):
-    BINDINGS = [Binding('escape', 'dismiss(False)', 'Закрыть')]
+    BINDINGS = [Binding('escape', 'dismiss(False)', 'Закрыть', priority=True)]
 
     def __init__(self, api: ControllerAPI, node_id: str, name: str):
         super().__init__()
@@ -24,7 +26,8 @@ class NodeResourcesScreen(ModalScreen[bool]):
         self.resources = {}
         self.validated_plan = None
         self.edit_revision = 0
-        self.loading = True
+        # Screen.loading installs a full-screen overlay that intercepts mouse input.
+        self.fetching = True
         self.busy = False
 
     def compose(self) -> ComposeResult:
@@ -45,42 +48,59 @@ class NodeResourcesScreen(ModalScreen[bool]):
                 yield Button('Применить', id='resource-apply', disabled=True, variant='success')
 
     def on_mount(self):
+        self.start_refresh()
+
+    def start_refresh(self):
+        self.fetching = True
+        self.query_one('#resource-refresh', Button).disabled = True
         self.run_worker(self.refresh_resources(), group='resources', exclusive=True)
 
+    async def read_resources(self, protocols=None):
+        try:
+            async with asyncio.timeout(READ_TIMEOUT_SECONDS):
+                return await self.api.node_resources(self.node_id, protocols)
+        except TimeoutError:
+            raise APIError('Истекло время ожидания ответа Controller.') from None
+
     async def refresh_resources(self):
-        self.loading = True
         self.edit_revision += 1
         self.resources = {}
-        self.query_one('#resource-summary', Static).update('Загрузка…')
+        self.query_one('#resource-summary', Static).update('Запрашиваю состояние ноды…  Esc — закрыть')
         self.query_one('#resource-bindings', Static).update('')
         self.query_one('#resource-status', Static).update('')
         self.validated_plan = None
         self.query_one('#resource-apply', Button).disabled = True
         self.query_one('#resource-validate', Button).disabled = True
         controls = self.query_one('#resource-protocols', SelectionList)
-        controls.clear_options()
+        controls.disabled = True
+        with controls.prevent(SelectionList.SelectedChanged):
+            controls.clear_options()
         try:
-            resources = await self.api.node_resources(self.node_id)
-            capabilities = await self.api.node_resource_capabilities(self.node_id) if resources.get('managed') else {}
+            resources = await self.read_resources()
         except APIError as error:
             self.query_one('#resource-summary', Static).update(
                 MIGRATION if error.status_code == 404 else str(error))
-            self.loading = False
+            self.query_one('#resource-status', Static).update('Обновить — повторить запрос · Esc — закрыть')
             return
+        finally:
+            self.fetching = False
+            if self.is_current:
+                self.query_one('#resource-refresh', Button).disabled = False
         self.resources = resources
         if not resources.get('managed'):
             self.query_one('#resource-summary', Static).update(MIGRATION)
-            self.loading = False
             return
-        caps = capabilities.get('capabilities') or resources.get('capabilities') or {}
+        caps = resources.get('capabilities') or {}
         desired, actual = resources.get('desired') or {}, resources.get('actual') or {}
         enabled = desired.get('enabled_protocols', [])
         installed = caps.get('installed_protocols') or []
-        for adapter in installed:
-            protocol = adapter['adapter_id']
-            if protocol in NAMES:
-                controls.add_option((NAMES[protocol] + ' · ' + ', '.join(adapter.get('versions', [])),
-                                     protocol, protocol in enabled))
+        with controls.prevent(SelectionList.SelectedChanged):
+            for adapter in installed:
+                protocol = adapter['adapter_id']
+                if protocol in NAMES:
+                    controls.add_option((NAMES[protocol] + ' · ' + ', '.join(adapter.get('versions', [])),
+                                         protocol, protocol in enabled))
+        controls.disabled = not controls.option_count
         issue = (actual.get('error') or {}).get('code') or resources.get('last_error_code') or '—'
         self.query_one('#resource-summary', Static).update(
             f'Состояние: {actual.get("state", "UNKNOWN")} · backend health: '
@@ -100,8 +120,7 @@ class NodeResourcesScreen(ModalScreen[bool]):
                         f'{"ready" if item.get("backend_ready") else "не готов"}'
                         + (' · ' + item['error']['code'] if item.get('error') else ''))
         self.query_one('#resource-bindings', Static).update('\n'.join(rows))
-        self.query_one('#resource-validate', Button).disabled = not bool(desired)
-        self.loading = False
+        self.query_one('#resource-validate', Button).disabled = not desired or controls.disabled
         self.render_plan()
 
     def plan(self):
@@ -122,7 +141,7 @@ class NodeResourcesScreen(ModalScreen[bool]):
 
     @on(SelectionList.SelectedChanged, '#resource-protocols')
     def edited(self):
-        if not self.loading and self.resources.get('managed'):
+        if not self.fetching and self.resources.get('managed'):
             self.edit_revision += 1
             self.validated_plan = None
             self.query_one('#resource-apply', Button).disabled = True
@@ -133,7 +152,7 @@ class NodeResourcesScreen(ModalScreen[bool]):
     @work(group='resources', exclusive=True)
     async def preview(self, edit_revision, protocols):
         try:
-            preview = await self.api.node_resources(self.node_id, protocols)
+            preview = await self.read_resources(protocols)
         except APIError as error:
             if edit_revision == self.edit_revision:
                 self.query_one('#resource-status', Static).update(str(error))
@@ -149,13 +168,12 @@ class NodeResourcesScreen(ModalScreen[bool]):
 
     @on(Button.Pressed, '#resource-refresh')
     def reload(self):
-        if not self.busy and not self.loading:
-            self.loading = True
-            self.run_worker(self.refresh_resources(), group='resources', exclusive=True)
+        if not self.busy and not self.fetching:
+            self.start_refresh()
 
     @on(Button.Pressed, '#resource-validate')
     def validate(self):
-        if self.busy or self.loading or self.query_one('#resource-validate', Button).disabled:
+        if self.busy or self.fetching or self.query_one('#resource-validate', Button).disabled:
             return
         self.busy = True
         self.validated_plan = None
@@ -187,14 +205,14 @@ class NodeResourcesScreen(ModalScreen[bool]):
 
     @on(Button.Pressed, '#resource-apply')
     async def apply(self):
-        if self.busy or self.loading or self.validated_plan is None or self.validated_plan != self.plan():
+        if self.busy or self.fetching or self.validated_plan is None or self.validated_plan != self.plan():
             return
         self.busy = True
         self.query_one('#resource-apply', Button).disabled = True
         try:
             await self.api.apply_node_resources(self.node_id, self.validated_plan,
                 (self.resources.get('actual') or {}).get('applied_revision'))
-            await self.refresh_resources()
+            self.start_refresh()
         except APIError as error:
             self.query_one('#resource-status', Static).update(str(error))
         finally:

@@ -17,6 +17,7 @@ REASONS = {
     'INGRESS_UNAVAILABLE': 'ingress ноды недоступен: проверьте состояние ноды',
     'ENVELOPE_MISMATCH': 'границы установки ноды не совпадают: требуется проверка миграции',
     'ACME_INGRESS_UNAVAILABLE': 'для ACME нет доступного TCP 80/443: выберите доступный challenge',
+    'NODE_STATE_TIMEOUT': 'Controller не успел получить состояние ноды. Повторите запрос.',
     'AGENT_TIMEOUT': 'нода не отвечает: проверьте адрес, порт управления, firewall провайдера и правило DOCKER-USER',
     'AGENT_UNREACHABLE': 'нода недоступна по сети: проверьте адрес ноды (DNS/IP) и маршрут',
     'AGENT_REFUSED': 'порт управления закрыт: Agent не запущен или опубликован на другом порту (install-node.sh --management-port)',

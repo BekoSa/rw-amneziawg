@@ -500,3 +500,30 @@ async def test_real_agent_client_rejects_unknown_version_on_versioned_node_model
         assert caught.value.reason == 'UNSUPPORTED_NODE_API'
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('options', [{}, {'capabilities_only': True}, {'protocols': []}])
+async def test_interactive_state_timeout_releases_transaction(monkeypatch, options):
+    import asyncio
+    from awg_controller import managed_node
+
+    controller, agent, _, _ = await setup_managed()
+    monkeypatch.setattr(managed_node, 'STATE_TIMEOUT_SECONDS', 0.5)
+    entered = asyncio.Event()
+
+    async def stalled(conn, registration):
+        await conn.execute("UPDATE node_resources SET last_error_code='UNCOMMITTED' WHERE node_id=%s",
+                           (registration.node_id,))
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(controller.resources, 'negotiate', stalled)
+    async with asyncio.timeout(3):
+        with pytest.raises(AgentError) as caught:
+            await controller.resources.state(agent.node, **options)
+    assert entered.is_set() and caught.value.reason == 'NODE_STATE_TIMEOUT'
+    async with controller.db.connect() as conn:
+        result = await managed_node.one(conn, '''SELECT pg_try_advisory_xact_lock(%s) AS acquired,
+            last_error_code FROM node_resources WHERE node_id=%s''', (managed_node.NODE_LOCK_ID, agent.node))
+        assert result['acquired'] and result['last_error_code'] != 'UNCOMMITTED'

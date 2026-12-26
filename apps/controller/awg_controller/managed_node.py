@@ -1,4 +1,5 @@
 """Extension-owned resource intent and negotiated ingress publication gate."""
+import asyncio
 from datetime import datetime, timedelta, timezone
 import ipaddress
 from uuid import UUID, uuid5
@@ -9,6 +10,7 @@ from awg_contracts.managed_node import (NodeCapabilities, NodeDesiredConfig,
 from .agent_client import AgentError
 
 NODE_LOCK_ID = 472319815
+STATE_TIMEOUT_SECONDS = 6
 
 
 class NodeResourceError(ValueError):
@@ -285,6 +287,15 @@ class NodeResourceController:
                 observed.backend_ready and observed.error is None for observed in actual.bindings) for binding in required)
 
     async def state(self, node_id, *, capabilities_only=False, protocols=None):
+        # One budget covers lock acquisition, negotiation and every preview RPC.
+        # Cancellation exits the transaction before the HTTP error is translated.
+        try:
+            async with asyncio.timeout(STATE_TIMEOUT_SECONDS):
+                return await self._state(node_id, capabilities_only, protocols)
+        except TimeoutError:
+            raise AgentError(reason="NODE_STATE_TIMEOUT") from None
+
+    async def _state(self, node_id, capabilities_only, protocols):
         async with self.db.connect() as conn:
             await conn.execute('SELECT pg_advisory_xact_lock(%s)', (NODE_LOCK_ID,))
             registration = await self._registration(conn, node_id)

@@ -78,6 +78,8 @@ class NodeResourcesScreen(ModalScreen[bool]):
         try:
             resources = await self.read_resources()
         except APIError as error:
+            if not self.is_current:
+                return
             self.query_one('#resource-summary', Static).update(
                 MIGRATION if error.status_code == 404 else str(error))
             self.query_one('#resource-status', Static).update('Обновить — повторить запрос · Esc — закрыть')
@@ -86,6 +88,8 @@ class NodeResourcesScreen(ModalScreen[bool]):
             self.fetching = False
             if self.is_current:
                 self.query_one('#resource-refresh', Button).disabled = False
+        if not self.is_current:
+            return
         self.resources = resources
         if not resources.get('managed'):
             self.query_one('#resource-summary', Static).update(MIGRATION)
@@ -154,10 +158,10 @@ class NodeResourcesScreen(ModalScreen[bool]):
         try:
             preview = await self.read_resources(protocols)
         except APIError as error:
-            if edit_revision == self.edit_revision:
+            if self.is_current and edit_revision == self.edit_revision:
                 self.query_one('#resource-status', Static).update(str(error))
             return
-        if edit_revision == self.edit_revision:
+        if self.is_current and edit_revision == self.edit_revision:
             self.resources['desired'] = preview.get('desired')
             self.query_one('#resource-validate', Button).disabled = not bool(preview.get('desired'))
             self.render_plan()
@@ -186,7 +190,7 @@ class NodeResourcesScreen(ModalScreen[bool]):
     async def check_plan(self, plan, edit_revision):
         try:
             result = await self.api.validate_node_resources(self.node_id, plan)
-            if edit_revision != self.edit_revision:
+            if not self.is_current or edit_revision != self.edit_revision:
                 return
             if result.get('valid'):
                 self.validated_plan = plan
@@ -196,7 +200,7 @@ class NodeResourcesScreen(ModalScreen[bool]):
                 text = 'Проверка не пройдена: ' + ', '.join(issue['code'] for issue in result.get('issues', []))
             self.query_one('#resource-status', Static).update(text)
         except APIError as error:
-            if edit_revision == self.edit_revision:
+            if self.is_current and edit_revision == self.edit_revision:
                 self.query_one('#resource-status', Static).update(str(error))
         finally:
             self.busy = False

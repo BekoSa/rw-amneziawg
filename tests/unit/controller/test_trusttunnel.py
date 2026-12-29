@@ -556,3 +556,57 @@ async def test_tt_traffic_epochs_rotation_and_legacy_agent(setup_tt):
     current = sample(second, 6, 15, 5, generation=2).model_copy(update={'peers': []})
     await c.reconcile()
     assert (await peer())['online'] is None
+
+
+@pytest.mark.asyncio
+async def test_tt_material_during_slow_poll_keeps_only_fresh_ready_entries(setup_tt, monkeypatch):
+    import asyncio
+    from awg_controller.trusttunnel import TT_LOCK_ID
+
+    c, _, agent, p = setup_tt
+    await activate(c, p)
+    tt = c.trusttunnel
+    previous = (await tt.material('stock-token')).entries
+    assert len(previous) == 1
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def stalled(registration, identity):
+        started.set()
+        await release.wait()
+        raise AgentError()
+
+    monkeypatch.setattr(agent, 'trusttunnel_state', stalled)
+    task = asyncio.create_task(tt.reconcile_cached())
+    try:
+        async with asyncio.timeout(4):
+            await started.wait()
+            for _ in range(3):
+                assert (await tt.material('stock-token')).entries == previous
+            async with c.db.connect() as conn:
+                # Rotation and revocation must still serialize with delivery.
+                assert not (await one(conn, 'SELECT pg_try_advisory_xact_lock(%s) AS locked',
+                                      (TT_LOCK_ID,)))['locked']
+            monkeypatch.setattr(tt.settings, 'ready_max_age', 0)
+            assert not (await tt.material('stock-token')).entries
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 4)
+    monkeypatch.undo()
+    assert not (await tt.material('stock-token')).entries
+    await tt.reconcile_cached()
+    assert (await tt.material('stock-token')).entries == previous
+
+
+@pytest.mark.asyncio
+async def test_tt_rotation_preserves_failed_poll_until_recovery(setup_tt):
+    c, upstream, agent, p = setup_tt
+    await activate(c, p)
+    agent.offline = True
+    await c.trusttunnel.reconcile_cached()
+    await c.trusttunnel.rotate_credentials(upstream.current.user_uuid)
+    async with c.db.connect() as conn:
+        row = await one(conn, 'SELECT last_error_code FROM tt_deployments WHERE profile_id=%s', (p.profile_id,))
+        assert row['last_error_code']
+    agent.offline = False
+    await c.trusttunnel.reconcile_cached()
+    assert (await c.trusttunnel.material('stock-token')).entries[0].credential_generation == 2

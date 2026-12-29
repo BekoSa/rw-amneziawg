@@ -177,9 +177,8 @@ class TrustTunnelController:
             encrypted = self.vault.encrypt(self._credential_context(user_uuid, generation), secrets.token_urlsafe(32))
             await conn.execute('''UPDATE tt_credentials SET encrypted_password=%s,credential_generation=%s
                 WHERE user_id=%s''', (encrypted, generation, user_uuid))
-            # New generation makes old runtime material unpublishable immediately.
-            await conn.execute('''UPDATE tt_deployments SET last_error_code=NULL WHERE id IN
-                (SELECT deployment_id FROM tt_peers WHERE user_id=%s)''', (user_uuid,))
+            # The generation gates this user. Only a successful poll may
+            # clear a deployment error shared by all its subscribers.
         self._wake()
 
     async def _desired(self, conn, profile, node, snapshot):
@@ -334,10 +333,11 @@ class TrustTunnelController:
             acquired = await one(conn, 'SELECT pg_try_advisory_lock(%s) AS acquired', (TT_RECONCILE_LOCK_ID,))
             if not acquired['acquired']:
                 return
+            delivery_lock = False
             try:
                 await self._poll_traffic(conn)
-                await conn.execute('SELECT pg_advisory_lock(%s)', (TT_LOCK_ID,))
                 async with conn.transaction():
+                    await conn.execute('SELECT pg_advisory_xact_lock(%s)', (TT_LOCK_ID,))
                     snapshot = {row['id']:User.model_validate(row['upstream']) for row in
                         await rows(conn, 'SELECT id,upstream FROM awg_users WHERE NOT deleted')}
                     nodes = await rows(conn, 'SELECT * FROM awg_nodes')
@@ -348,11 +348,17 @@ class TrustTunnelController:
                                                  (profile.profile_id, node['id']))
                             if node['id'] in profile.node_ids or existing:
                                 await self._desired(conn, profile, node, snapshot)
+                    # Downgrade at commit without a gap for lifecycle writers.
+                    # Readers can check the committed revision and fresh READY
+                    # state while delivery waits for agents on other nodes.
+                    await conn.execute('SELECT pg_advisory_lock_shared(%s)', (TT_LOCK_ID,))
+                    delivery_lock = True
                 for deployment in await rows(conn, '''SELECT d.*,n.registration FROM tt_deployments d
                     JOIN awg_nodes n ON n.id=d.node_id WHERE d.encrypted_desired IS NOT NULL'''):
                     await self._deliver(conn, deployment)
             finally:
-                await conn.execute('SELECT pg_advisory_unlock(%s)', (TT_LOCK_ID,))
+                if delivery_lock:
+                    await conn.execute('SELECT pg_advisory_unlock_shared(%s)', (TT_LOCK_ID,))
                 await conn.execute('SELECT pg_advisory_unlock(%s)', (TT_RECONCILE_LOCK_ID,))
 
     async def reconcile_cached(self):

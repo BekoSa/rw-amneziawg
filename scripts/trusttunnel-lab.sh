@@ -48,6 +48,12 @@ case "$action" in
         if [ "$action" = down ]; then
             compose down
         else
+            # Real Mihomo provider refresh against a loopback-only gateway fixture.
+            docker run --rm --network none --read-only --tmpfs /tmp:exec --cap-drop ALL \
+                --security-opt no-new-privileges -v "$PWD:/workspace:ro" -w /workspace \
+                -e MIHOMO_BIN=/usr/local/bin/mihomo \
+                -e PYTHONPATH=/workspace:/workspace/apps/subscription-gateway:/workspace/packages/contracts:/workspace/packages/capabilities:/workspace/packages/awg-config:/workspace/packages/subscription-renderers \
+                awg-tt-client:local pytest -p no:cacheprovider -q tests/integration/test_mihomo_provider.py
             compose up -d pebble tt-server tt-client tt-target tt-throne
             if [ "$#" -eq 0 ]; then set -- -q tests/integration/test_trusttunnel.py tests/integration/test_throne_trusttunnel.py; fi
             # Avoid a pipeline hiding pytest failure. Output is retained even on failure.

@@ -41,6 +41,11 @@ class Controller:
             await conn.execute('DELETE FROM awg_errors WHERE id < (SELECT COALESCE(max(id),0)-1000 FROM awg_errors)')
 
     async def loop(self):
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(self.trusttunnel.readiness_loop())
+            await self._reconcile_loop()
+
+    async def _reconcile_loop(self):
         while True:
             self.wakeup.clear()
             try:

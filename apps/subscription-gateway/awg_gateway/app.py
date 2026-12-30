@@ -16,7 +16,7 @@ from starlette.responses import Response, StreamingResponse
 
 from awg_contracts import SubscriptionMaterial
 from awg_contracts.trusttunnel import TrustTunnelMaterial
-from awg_capabilities import FAMILIES, identify, mihomo_core, mihomo_core_supports, trusttunnel_supported, native_trusttunnel_supported
+from awg_capabilities import FAMILIES, identify, mihomo_core, mihomo_core_supports, trusttunnel_supported
 from subscription_renderers import (PROVIDER_HEADER, RawAWGRenderer, accepts, enrich, enrich_info, info_document,
                                     mihomo_provider)
 from subscription_renderers import trusttunnel as tt_renderer
@@ -244,6 +244,20 @@ def create_app(settings: GatewaySettings | None = None, stock_client: httpx.Asyn
             await result.aclose()
             app.state.controller.cookies.clear()
 
+    async def mihomo_entries(token: str):
+        """One retry for transport/5xx failures, never retry denial or confirmed empty results."""
+        async with asyncio.timeout(config.trusttunnel_timeout):
+            try:
+                async with asyncio.timeout(config.trusttunnel_timeout / 2):
+                    return (await tt_material(token)).entries
+            except httpx.HTTPStatusError as error:
+                if not 500 <= error.response.status_code < 600:
+                    raise
+            except (TimeoutError, httpx.TransportError):
+                pass
+            await asyncio.sleep(min(0.1, config.trusttunnel_timeout / 10))
+            return (await tt_material(token)).entries
+
     async def send_stock(request: Request, raw_path: bytes, query: bytes, body: bytes = b''):
         headers = sanitize_headers(request.scope['headers'], request=True, trust_forwarded=config.trust_forwarded)
         url = httpx.URL(config.stock_url).copy_with(raw_path=raw_path + (b'?' + query if query else b''))
@@ -299,37 +313,51 @@ def create_app(settings: GatewaySettings | None = None, stock_client: httpx.Asyn
             log.info('subscription client=mihomo-provider core=%s awg=skipped reason=stock-denied', version)
             return Response(status_code=upstream.status_code if upstream.status_code != 200 else 403,
                             headers={'cache-control': 'no-store'})
-        awg_available = True
-        peers = []
-        try:
+        ua = request.headers.get('user-agent', '')
+        tt_only = request.headers.get(PROVIDER_HEADER) == tt_renderer.TT_PROVIDER_HEADER
+        allow_tt = (not stock_denied(upstream) and identify(ua).family == 'mihomo'
+                    and trusttunnel_supported(ua) and not CONDITIONAL_HEADERS.intersection(request.headers)
+                    and upstream.headers.get('content-encoding', 'identity').lower() == 'identity'
+                    and 'no-transform' not in upstream.headers.get('cache-control', '').lower())
+
+        async def fetch_awg():
+            if tt_only:
+                return []
             async with asyncio.timeout(config.enrichment_timeout):
-                peers = [p for p in (await material(token)).peers
-                         if FAMILIES['mihomo'].supports(p.protocol) and mihomo_core_supports(core, p.protocol)]
-            body = mihomo_provider(peers)
-        except Exception as error:
-            # 503 keeps the provider the core already has; never include exception text.
-            app.state.render_errors += 1
-            log.warning('subscription client=mihomo-provider core=%s awg=failed error=%s', version, type(error).__name__)
-            awg_available = False
-            body = mihomo_provider([])
-        tt_available = False
-        if (not stock_denied(upstream) and identify(request.headers.get('user-agent', '')).family == 'mihomo'
-                and trusttunnel_supported(request.headers.get('user-agent', ''))
-                and not CONDITIONAL_HEADERS.intersection(request.headers)
-                and upstream.headers.get('content-encoding', 'identity').lower() == 'identity'
-                and 'no-transform' not in upstream.headers.get('cache-control', '').lower()):
-            try:
-                async with asyncio.timeout(config.trusttunnel_timeout):
-                    entries = (await tt_material(token)).entries
-                # Keep AWG provider output byte-for-byte when TT has nothing publishable.
-                body = tt_renderer.enrich(body, entries, request.headers.get('user-agent', ''))
-                tt_available = bool(entries)
-            except Exception as error:
+                return [p for p in (await material(token)).peers
+                        if FAMILIES['mihomo'].supports(p.protocol) and mihomo_core_supports(core, p.protocol)]
+
+        async def fetch_tt():
+            return await mihomo_entries(token) if allow_tt else []
+
+        peers, entries = await asyncio.gather(fetch_awg(), fetch_tt(), return_exceptions=True)
+        for protocol, value in (('awg', peers), ('trusttunnel', entries)):
+            if isinstance(value, asyncio.CancelledError):
+                raise value
+            if isinstance(value, Exception):
                 app.state.render_errors += 1
-                log.warning('subscription client=mihomo-provider trusttunnel=failed error=%s', type(error).__name__)
-        if not awg_available and not tt_available:
+                log.warning('subscription client=mihomo-provider core=%s %s=failed error=%s',
+                            version, protocol, type(value).__name__)
+        # A failed TT lookup is not a successful removal. Do not overwrite
+        # the core's working provider with an AWG-only response.
+        if isinstance(entries, Exception) or (isinstance(peers, Exception) and not entries):
             return Response(status_code=503, headers={'cache-control': 'no-store'})
-        log.info('subscription client=mihomo-provider core=%s awg=served proxies=%d', version, len(peers))
+        if isinstance(peers, Exception):
+            peers = []
+        body = mihomo_provider(peers)
+        if allow_tt and not entries and not peers:
+            # Mihomo 1.19.36 rejects an empty provider and keeps its old
+            # credentials. Explicitly replace a confirmed empty set, never
+            # route it via DIRECT or use this on a transient lookup failure.
+            body = b'proxies: [{name: "TrustTunnel unavailable", type: reject}]\n'
+        if entries:
+            rendered = tt_renderer.enrich(body, entries, ua)
+            if rendered == body:
+                log.warning('subscription client=mihomo-provider trusttunnel=failed error=NoRenderedEntries')
+                return Response(status_code=503, headers={'cache-control': 'no-store'})
+            body = rendered
+        log.info('subscription client=mihomo-provider core=%s awg=served proxies=%d tt_enabled=%s ready_entries=%d',
+                 version, len(peers), allow_tt, len(entries))
         return Response(body, media_type='text/yaml; charset=utf-8', headers={'cache-control': 'private, no-store'})
 
     async def tt_download(request: Request, token: str):
@@ -397,7 +425,8 @@ def create_app(settings: GatewaySettings | None = None, stock_client: httpx.Asyn
                 return await tt_download(request, matched['token'])
             except httpx.HTTPError:
                 return Response('Stock subscription unavailable', status_code=502, headers={'cache-control': 'no-store'})
-        if matched and matched['suffix'] is None and request.method == 'GET' and request.headers.get(PROVIDER_HEADER) == 'mihomo':
+        if (matched and matched['suffix'] is None and request.method == 'GET'
+                and request.headers.get(PROVIDER_HEADER) in ('mihomo', tt_renderer.TT_PROVIDER_HEADER)):
             try:
                 return await awg_provider(request, matched['token'])
             except httpx.HTTPError:
@@ -461,9 +490,11 @@ def create_app(settings: GatewaySettings | None = None, stock_client: httpx.Asyn
         await upstream.aclose()
         app.state.render_total += 1
         result = stock
+        awg_loaded = False
         try:
             async with asyncio.timeout(config.enrichment_timeout):
                 peers = await material(matched['token'])
+                awg_loaded = True
                 if info:
                     result = enrich_info(stock, peers.peers)
                 else:
@@ -479,23 +510,40 @@ def create_app(settings: GatewaySettings | None = None, stock_client: httpx.Asyn
             status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
             log.warning('subscription client=%s awg=failed error=%s%s', client, type(error).__name__,
                         f' controller_status={status}' if status else '')
-        if info or trusttunnel_supported(request.headers.get('user-agent', '')):
+        ua = request.headers.get('user-agent', '')
+        mihomo = not info and cap.renderer == 'mihomo'
+        # An app may have no AWG peers. Offer the provider only, leaving
+        # version negotiation and delivery of credentials to the core.
+        discover_tt = mihomo and core is None and result == stock
+        if info or trusttunnel_supported(ua) or discover_tt:
             try:
-                async with asyncio.timeout(config.trusttunnel_timeout):
-                    native_format = 'all' if info else 'deeplink' if native_trusttunnel_supported(request.headers.get('user-agent', '')) else None
-                    entries = (await tt_material(matched['token'], native_format)).entries
-                    if info:
-                        download = ((public_url(upstream) or config.subscription_prefix + matched['token']).split('?', 1)[0].rstrip('/')
-                                    + '/trusttunnel')
-                        result = tt_renderer.enrich_info(result, entries, download)
-                    else:
-                        result = tt_renderer.enrich(result, entries, request.headers.get('user-agent', ''))
-                log.info('subscription client=%s trusttunnel ready_entries=%d deeplinks=%d toml=%d', client,
-                         len(entries), sum(e.native_deeplink is not None for e in entries),
-                         sum(e.native_toml is not None for e in entries))
+                if mihomo:
+                    entries = await mihomo_entries(matched['token'])
+                else:
+                    async with asyncio.timeout(config.trusttunnel_timeout):
+                        native_format = 'all' if info else 'deeplink'
+                        entries = (await tt_material(matched['token'], native_format)).entries
+                before_tt = result
+                if info:
+                    download = ((public_url(upstream) or config.subscription_prefix + matched['token']).split('?', 1)[0].rstrip('/')
+                                + '/trusttunnel')
+                    result = tt_renderer.enrich_info(result, entries, download)
+                elif discover_tt:
+                    if entries:
+                        result = tt_renderer.provider_reference(result, public_url(upstream))
+                else:
+                    result = tt_renderer.enrich(result, entries, ua)
+                log.info('subscription client=%s trusttunnel ready_entries=%d deeplinks=%d toml=%d changed=%s provider=%s',
+                         client, len(entries), sum(e.native_deeplink is not None for e in entries),
+                         sum(e.native_toml is not None for e in entries), result != before_tt, discover_tt)
             except Exception as error:
                 app.state.render_errors += 1
-                log.warning('subscription client=%s trusttunnel=failed error=%s', client, type(error).__name__)
+                status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
+                transient = isinstance(error, (TimeoutError, httpx.TransportError)) or (status and status >= 500)
+                if mihomo and transient and awg_loaded and public_url(upstream):
+                    result = tt_renderer.provider_reference(result, public_url(upstream))
+                log.warning('subscription client=%s trusttunnel=failed error=%s controller_status=%s',
+                            client, type(error).__name__, status)
         if result != stock:
             response_headers = [(name, value) for name, value in response_headers if name.lower() not in BODY_VALIDATORS]
             response_headers.append((b'cache-control', b'private, no-store'))

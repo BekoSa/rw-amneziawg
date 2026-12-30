@@ -179,8 +179,11 @@ class NodeResourceController:
         actual = await self.agents.node_state(registration)
         if actual.node_id != registration.node_id:
             raise AgentError('Node identity mismatch', 'AGENT_IDENTITY_MISMATCH')
-        await conn.execute('''UPDATE node_resources SET actual=%s,last_seen_at=now(),last_error_code=NULL WHERE node_id=%s''',
-            (Jsonb(actual.model_dump(mode='json')), registration.node_id))
+        # A concurrent readiness check may already have seen newer bindings.
+        await conn.execute('''UPDATE node_resources SET actual=%s,last_seen_at=clock_timestamp(),last_error_code=NULL
+            WHERE node_id=%s AND (actual IS NULL OR (actual->>'observed_at')::timestamptz < %s OR
+                (actual->>'observed_at')::timestamptz > clock_timestamp()+interval '5 seconds')''',
+            (Jsonb(actual.model_dump(mode='json')), registration.node_id, actual.observed_at))
         return actual
 
     async def ensure(self, conn, registration):

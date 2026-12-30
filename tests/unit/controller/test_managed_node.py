@@ -527,3 +527,30 @@ async def test_interactive_state_timeout_releases_transaction(monkeypatch, optio
         result = await managed_node.one(conn, '''SELECT pg_try_advisory_xact_lock(%s) AS acquired,
             last_error_code FROM node_resources WHERE node_id=%s''', (managed_node.NODE_LOCK_ID, agent.node))
         assert result['acquired'] and result['last_error_code'] != 'UNCOMMITTED'
+
+
+@pytest.mark.asyncio
+async def test_background_readiness_requires_fresh_managed_bindings(monkeypatch):
+    from awg_contracts import TrustTunnelProfile
+    from tests.unit.controller.test_trusttunnel import activate
+
+    controller, agent, _, user = await setup_managed()
+    await controller.reconcile()
+    profile = TrustTunnelProfile(profile_id=uuid4(), name='managed', node_ids=[agent.node],
+        endpoint={'host':'vpn.example.org','port':2443}, access={'user_ids':[user.user_uuid]},
+        tls={'domain':'vpn.example.org','email':'admin@example.org','challenge':'http-01'})
+    await activate(controller, profile)
+    tt = controller.trusttunnel
+    async with controller.db.connect() as conn:
+        await conn.execute("UPDATE node_resources SET last_seen_at=now()-interval '1 hour' WHERE node_id=%s",
+                           (agent.node,))
+    assert not (await tt._material_for_user(user)).entries
+    await tt.refresh_readiness()
+    assert (await tt._material_for_user(user)).entries
+
+    async def lost_bindings(registration):
+        return NodeActualState(node_id=registration.node_id)
+
+    monkeypatch.setattr(agent, 'node_state', lost_bindings)
+    await tt.refresh_readiness()
+    assert not (await tt._material_for_user(user)).entries

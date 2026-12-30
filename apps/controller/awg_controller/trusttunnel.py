@@ -40,6 +40,7 @@ class TrustTunnelController:
                              getattr(settings, 'previous_encryption_keys', None))
         self.wakeup = None
         self.resources = None
+        self._probe_offset = 0
 
     def _wake(self):
         if self.wakeup is not None:
@@ -361,6 +362,91 @@ class TrustTunnelController:
                     await conn.execute('SELECT pg_advisory_unlock_shared(%s)', (TT_LOCK_ID,))
                 await conn.execute('SELECT pg_advisory_unlock(%s)', (TT_RECONCILE_LOCK_ID,))
 
+    async def readiness_loop(self):
+        # Independent of the upstream snapshot and the delivery queue. A
+        # backlog of offline agents must not postpone the next round forever.
+        interval = min(30, self.settings.ready_max_age / 3)
+        while True:
+            try:
+                async with asyncio.timeout(interval):
+                    await self.refresh_readiness()
+            except TimeoutError:
+                pass
+            except Exception as failure:
+                log.warning('trusttunnel readiness failed error=%s', type(failure).__name__)
+            await asyncio.sleep(interval)
+
+    async def refresh_readiness(self):
+        # No lifecycle locks or open transactions during remote calls. xmin
+        # identifies the exact committed status row seen before polling.
+        # The registration is checked separately, ignoring unrelated AWG writes.
+        async with self.db.connect() as conn:
+            targets = await rows(conn, """
+                SELECT d.id,d.xmin::text AS deployment_version,n.registration,
+                       r.xmin::text AS resource_version,r.capabilities IS NOT NULL AS managed
+                FROM tt_deployments d JOIN awg_nodes n ON n.id=d.node_id
+                LEFT JOIN node_resources r ON r.node_id=d.node_id
+                WHERE d.last_error_code IS NULL AND d.actual IS NOT NULL
+                  AND d.desired_digest=d.actual->>'applied_digest'
+                ORDER BY d.id
+            """)
+        limit = asyncio.Semaphore(8)
+
+        async def probe(target, ingress):
+            async with limit:
+                if not ingress:
+                    self._probe_offset += 1
+                try:
+                    async with asyncio.timeout(3):
+                        await self._refresh_observation(target, ingress)
+                except (AgentError, TimeoutError):
+                    # An unreachable node cannot extend or erase prior evidence.
+                    pass
+                except Exception as failure:
+                    log.warning('trusttunnel observation failed error=%s', type(failure).__name__)
+
+        # Rotate the starting point if a large fleet exceeds the round budget.
+        if not targets:
+            return
+        start = self._probe_offset % len(targets)
+        self._probe_offset = start
+        seen_nodes = set()
+        async with asyncio.TaskGroup() as tasks:
+            for target in targets[start:] + targets[:start]:
+                tasks.create_task(probe(target, False))
+                node = target['registration']['node_id']
+                if target['managed'] and node not in seen_nodes:
+                    seen_nodes.add(node)
+                    tasks.create_task(probe(target, True))
+
+    async def _refresh_observation(self, target, ingress):
+        registration = NodeRegistration.model_validate(target['registration'])
+        if not registration.enabled:
+            return
+        if ingress:
+            actual = await self.agents.node_state(registration)
+            if actual.node_id != registration.node_id:
+                return
+            identity, version = registration.node_id, target['resource_version']
+            update = 'UPDATE node_resources SET actual=%s,last_seen_at=now() WHERE node_id=%s'
+        else:
+            actual = await self.agents.trusttunnel_state(registration, target['id'])
+            if actual.deployment_id != target['id']:
+                return
+            identity, version = target['id'], target['deployment_version']
+            update = 'UPDATE tt_deployments SET actual=%s,last_seen_at=now() WHERE id=%s'
+        now = datetime.now(timezone.utc)
+        if not now - timedelta(seconds=self.settings.ready_max_age) <= actual.observed_at <= now + timedelta(seconds=5):
+            return
+        # Save negative observations too. Never clear delivery errors, advance
+        # intent, acknowledge removals or replace a concurrent writer's result.
+        async with self.db.connect() as conn:
+            await conn.execute(update + """
+                AND xmin::text=%s AND (actual IS NULL OR (actual->>'observed_at')::timestamptz < %s)
+                AND EXISTS (SELECT 1 FROM awg_nodes WHERE id=%s AND registration=%s)
+            """, (Jsonb(actual.model_dump(mode='json')), identity, version, actual.observed_at,
+                  registration.node_id, Jsonb(target['registration'])))
+
     async def reconcile_cached(self):
         """Use only known cache facts during outages; absence is never inferred."""
         # Cache is read only after reconcile owns TT_LOCK_ID. Reading it here
@@ -379,8 +465,20 @@ class TrustTunnelController:
                     # not block revocation. Enabled snapshots retain path authority.
                     if desired.profile.enabled and (failure.reason not in {'PORT_IN_USE','INGRESS_UNAVAILABLE','BACKEND_NOT_READY'} or not await self.resources.existing_path(conn,desired,'trusttunnel')):
                         raise
-            await self._capabilities(registration)
-            actual = await self.agents.trusttunnel_state(registration, deployment['id'])
+            # A single failed read need not withdraw a healthy deployment.
+            # Only repeat read-only calls. Never replay a validation or apply.
+            try:
+                await self._capabilities(registration)
+                actual = await self.agents.trusttunnel_state(registration, deployment['id'])
+            except AgentError as failure:
+                if failure.reason not in {'AGENT_TIMEOUT', 'AGENT_UNREACHABLE', 'AGENT_REFUSED'}:
+                    raise
+                try:
+                    async with asyncio.timeout(3):
+                        await self._capabilities(registration)
+                        actual = await self.agents.trusttunnel_state(registration, deployment['id'])
+                except TimeoutError:
+                    raise AgentError(reason='AGENT_TIMEOUT') from None
             if actual.deployment_id != desired.deployment_id:
                 raise AgentError('Deployment identity mismatch')
             # accepted initial issuance must be polled, not reapplied each period.
@@ -396,8 +494,13 @@ class TrustTunnelController:
                     raise AgentError('Deployment identity mismatch')
             if self.resources is not None:
                 await self.resources.refresh(conn, registration)
-            await conn.execute('''UPDATE tt_deployments SET actual=%s,last_seen_at=now(),last_error_code=NULL
-                WHERE id=%s''', (Jsonb(actual.model_dump(mode='json')), deployment['id']))
+            # A newer health observation can land during ingress refresh.
+            saved = await conn.execute('''UPDATE tt_deployments SET actual=%s,last_seen_at=now(),last_error_code=NULL
+                WHERE id=%s AND (last_seen_at IS NOT DISTINCT FROM %s OR
+                    (actual->>'observed_at')::timestamptz < %s)''',
+                (Jsonb(actual.model_dump(mode='json')), deployment['id'], deployment['last_seen_at'], actual.observed_at))
+            if not saved.rowcount:
+                return
             if actual.applied_revision == desired.revision and actual.applied_digest == deployment['desired_digest']:
                 await conn.execute('''UPDATE tt_tombstones SET acknowledged_at=now() WHERE acknowledged_at IS NULL
                     AND peer_id IN (SELECT id FROM tt_peers WHERE deployment_id=%s AND NOT present)''', (deployment['id'],))
@@ -474,12 +577,17 @@ class TrustTunnelController:
             registration = NodeRegistration.model_validate(row['registration'])
             if self.resources is not None and not await self.resources.publishable(conn, desired.node_id,
                     desired.deployment_id, active.endpoint.port, 'trusttunnel'):
+                log.info('trusttunnel material skipped reason=ingress')
                 continue
-            if (not self._publishable(row, desired, actual, active, registration, datetime.now(timezone.utc)) or
-                    not eligible(user, active.access.squad_ids, active.access.user_ids,
+            if not self._publishable(row, desired, actual, active, registration, datetime.now(timezone.utc)):
+                reason = 'delivery-error' if row['last_error_code'] else 'readiness'
+                log.info('trusttunnel material skipped reason=%s', reason)
+                continue
+            if (not eligible(user, active.access.squad_ids, active.access.user_ids,
                                  int(stored['usage']), self.settings.quota_policy) or
                     not eligible(cached_user, active.access.squad_ids, active.access.user_ids,
                                  int(stored['usage']), self.settings.quota_policy)):
+                log.info('trusttunnel material skipped reason=access')
                 continue
             peer = next((client for client in desired.clients if client.peer_id == row['peer_id'] and
                          client.user_uuid == user.user_uuid and

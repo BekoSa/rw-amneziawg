@@ -610,3 +610,80 @@ async def test_tt_rotation_preserves_failed_poll_until_recovery(setup_tt):
     agent.offline = False
     await c.trusttunnel.reconcile_cached()
     assert (await c.trusttunnel.material('stock-token')).entries[0].credential_generation == 2
+
+
+@pytest.mark.asyncio
+async def test_tt_background_readiness_during_blocked_reconcile(setup_tt, monkeypatch):
+    import asyncio
+
+    c, _, agent, p = setup_tt
+    await activate(c, p)
+    tt = c.trusttunnel
+    async with c.db.connect() as conn:
+        await conn.execute("UPDATE tt_deployments SET last_seen_at=now()-interval '1 hour' WHERE profile_id=%s",
+                           (p.profile_id,))
+    assert not (await tt.material('stock-token')).entries
+    agent.offline = True
+    await tt.refresh_readiness()
+    assert not (await tt.material('stock-token')).entries
+    agent.offline = False
+    started = asyncio.Event()
+
+    async def stalled():
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(c, 'reconcile', stalled)
+    task = asyncio.create_task(c.loop())
+    try:
+        async with asyncio.timeout(5):
+            await started.wait()
+            while not (await tt.material('stock-token')).entries:
+                await asyncio.sleep(.05)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    agent.expired = True
+    await tt.refresh_readiness()
+    assert not (await tt.material('stock-token')).entries
+
+
+@pytest.mark.asyncio
+async def test_tt_late_readiness_does_not_replace_error(setup_tt, monkeypatch):
+    c, _, agent, p = setup_tt
+    await activate(c, p)
+    tt = c.trusttunnel
+    original = agent.trusttunnel_state
+    previous = (await tt.status(p.profile_id))['items'][0]
+
+    async def late(registration, identity):
+        response = await original(registration, identity)
+        async with c.db.connect() as conn:
+            await conn.execute("UPDATE tt_deployments SET last_error_code='AGENT_TIMEOUT' WHERE id=%s", (identity,))
+        return response
+
+    monkeypatch.setattr(agent, 'trusttunnel_state', late)
+    await tt.refresh_readiness()
+    latest = (await tt.status(p.profile_id))['items'][0]
+    assert latest['last_error_code'] == 'AGENT_TIMEOUT'
+    assert latest['last_seen_at'] == previous['last_seen_at']
+    assert not (await tt.material('stock-token')).entries
+
+
+@pytest.mark.asyncio
+async def test_transient_state_failure_rechecks_before_withdrawing_tt(setup_tt, monkeypatch):
+    c, _, agent, p = setup_tt
+    await activate(c, p)
+    original = agent.trusttunnel_state
+    calls = []
+
+    async def unstable(registration, identity):
+        calls.append(identity)
+        if len(calls) == 1:
+            raise AgentError(reason='AGENT_TIMEOUT')
+        return await original(registration, identity)
+
+    monkeypatch.setattr(agent, 'trusttunnel_state', unstable)
+    await c.trusttunnel.reconcile_cached()
+    assert len(calls) == 2 and (await c.trusttunnel.material('stock-token')).entries

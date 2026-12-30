@@ -48,10 +48,13 @@ def test_tt_malformed_stock_is_preserved(tt_entry, stock):
     assert enrich(stock, [tt_entry], 'mihomo/v1.19.32') == stock
 
 
-def test_tt_duplicates_do_not_replace_stock_or_rewrite_unchanged_body(tt_entry):
+def test_tt_duplicates_preserve_stock_and_add_distinct_peer_once(tt_entry):
     from subscription_renderers.trusttunnel import enrich
     stock = yaml.safe_dump({'proxies': [{'name': tt_entry.name, 'type': 'direct'}]}, allow_unicode=True).encode()
-    assert enrich(stock, [tt_entry, tt_entry], 'mihomo/v1.19.32') == stock
+    rendered = enrich(stock, [tt_entry, tt_entry], 'mihomo/v1.19.32')
+    original, tt = yaml.safe_load(rendered)['proxies']
+    assert original == {'name': tt_entry.name, 'type': 'direct'}
+    assert tt['name'] == tt_entry.name + ' (TT)' and tt['type'] == 'trusttunnel'
 
 
 def test_native_exports_are_opaque_verbatim_not_generated(tt_entry):
